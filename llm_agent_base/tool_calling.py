@@ -66,6 +66,30 @@ def _json_schema_for(tp) -> dict:
     return {"type": _JSON_TYPE_MAP.get(tp, "string")}
 
 
+def _normalize_tool_arguments(args) -> dict | None:
+    """Coerce tool-call ``arguments`` into a kwargs dict.
+
+    Most providers send ``arguments`` as a JSON object (e.g. ``{"query": ...}``),
+    but some models wrap it in a single-element list (``[{"query": ...}]``) or
+    double-encode it as a JSON string. Both are recoverable, and silently
+    dropping such a call is worse than any error it could cause: the raw
+    tool-call JSON leaks out as the model's final answer.
+
+    Returns the arguments dict, or ``None`` when it cannot be used as kwargs.
+    """
+    if isinstance(args, dict):
+        return args
+    if isinstance(args, list) and len(args) == 1 and isinstance(args[0], dict):
+        return args[0]
+    if isinstance(args, str):
+        try:
+            # Each decode strictly shrinks the string, so this terminates.
+            return _normalize_tool_arguments(json.loads(args))
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
 _ARGS_HEADER_RE = re.compile(r"^(args|arguments|parameters)\s*:\s*$", re.IGNORECASE)
 _SECTION_HEADER_RE = re.compile(
     r"^(returns?|raises?|yields?|examples?|notes?|attributes?)\s*:\s*$", re.IGNORECASE
@@ -174,7 +198,9 @@ def _extract_text_tool_call(text: str) -> tuple[str, dict] | None:
     """Find an inline tool-call JSON object in ``text``.
 
     Recognizes both the ``{"name": <tool>, "arguments": {<args>}}`` shape and
-    the single-key ``{<tool>: {<args>}}`` shape emitted by some models.
+    the single-key ``{<tool>: {<args>}}`` shape emitted by some models. The
+    arguments payload goes through :func:`_normalize_tool_arguments`, so
+    variant encodings (a single-element list, a JSON string) are accepted too.
 
     Returns ``(tool_name, arguments_dict)`` or ``None``.
     """
@@ -191,8 +217,8 @@ def _extract_text_tool_call(text: str) -> tuple[str, dict] | None:
         if not isinstance(obj, dict):
             continue
         name = obj.get("name")
-        args = obj.get("arguments")
-        if isinstance(name, str) and isinstance(args, dict):
+        args = _normalize_tool_arguments(obj.get("arguments"))
+        if isinstance(name, str) and args is not None:
             return name, args
         if len(obj) == 1:
             key, value = next(iter(obj.items()))
@@ -283,7 +309,18 @@ def execute_tool_loop(
                         print(f"[debug] LLM called unknown tool '{tc.function.name}'")
                 else:
                     try:
-                        args = json.loads(tc.function.arguments)
+                        raw = tc.function.arguments
+                        if raw is None or (isinstance(raw, str) and not raw.strip()):
+                            # A zero-argument tool: providers vary between
+                            # omitting arguments, sending null, or sending "".
+                            args = {}
+                        else:
+                            args = _normalize_tool_arguments(raw)
+                            if args is None:
+                                raise TypeError(
+                                    "tool arguments must be a JSON object, got "
+                                    f"{raw!r}"
+                                )
                         result = str(fn(**args))
                         if debug:
                             print(f"[debug] tool '{tc.function.name}' args={args} result={result}")
