@@ -90,6 +90,27 @@ def _normalize_tool_arguments(args) -> dict | None:
     return None
 
 
+def _tool_argument_batch(value) -> list[dict] | None:
+    """Expand an inline tool-call payload into one argument dict per call.
+
+    A model writing a tool call as text sometimes batches several invocations
+    of the same tool by listing one argument object per call, e.g.
+    ``{"search_knowledge": [{"query": "a"}, {"query": "b"}]}``. Returns one
+    dict per invocation, or ``None`` if the payload is unusable — including
+    when only *some* elements are usable, since half-executing a batch would
+    drop calls the model is counting on.
+    """
+    if isinstance(value, list):
+        batch = [
+            args
+            for item in value
+            if (args := _normalize_tool_arguments(item)) is not None
+        ]
+        return batch if batch and len(batch) == len(value) else None
+    args = _normalize_tool_arguments(value)
+    return None if args is None else [args]
+
+
 _ARGS_HEADER_RE = re.compile(r"^(args|arguments|parameters)\s*:\s*$", re.IGNORECASE)
 _SECTION_HEADER_RE = re.compile(
     r"^(returns?|raises?|yields?|examples?|notes?|attributes?)\s*:\s*$", re.IGNORECASE
@@ -194,15 +215,22 @@ def build_tool_schema(fn: Callable) -> dict:
     }
 
 
-def _extract_text_tool_call(text: str) -> tuple[str, dict] | None:
-    """Find an inline tool-call JSON object in ``text``.
+def _extract_text_tool_call(text: str) -> list[tuple[str, dict]] | None:
+    """Find inline tool-call JSON object(s) in ``text``.
 
-    Recognizes both the ``{"name": <tool>, "arguments": {<args>}}`` shape and
-    the single-key ``{<tool>: {<args>}}`` shape emitted by some models. The
-    arguments payload goes through :func:`_normalize_tool_arguments`, so
-    variant encodings (a single-element list, a JSON string) are accepted too.
+    Recognizes the shapes models emit when they call a tool in prose instead of
+    through the structural API:
 
-    Returns ``(tool_name, arguments_dict)`` or ``None``.
+    - ``{"name": <tool>, "arguments": {<args>}}``
+    - ``{<tool>: {<args>}}`` — a single call
+    - ``{<tool>: [{<args>}, ...]}`` — the same tool batched over several
+      argument sets, e.g. one query per search
+
+    Either shape may carry a batch, and the arguments payload goes through
+    :func:`_normalize_tool_arguments`, so variant encodings (a JSON string, a
+    list wrapper) are accepted too.
+
+    Returns a list of ``(tool_name, arguments_dict)`` tuples, or ``None``.
     """
     if not text or "{" not in text:
         return None
@@ -217,13 +245,16 @@ def _extract_text_tool_call(text: str) -> tuple[str, dict] | None:
         if not isinstance(obj, dict):
             continue
         name = obj.get("name")
-        args = _normalize_tool_arguments(obj.get("arguments"))
-        if isinstance(name, str) and args is not None:
-            return name, args
+        if isinstance(name, str):
+            batch = _tool_argument_batch(obj.get("arguments"))
+            if batch is not None:
+                return [(name, args) for args in batch]
         if len(obj) == 1:
             key, value = next(iter(obj.items()))
-            if isinstance(key, str) and isinstance(value, dict):
-                return key, value
+            if isinstance(key, str):
+                batch = _tool_argument_batch(value)
+                if batch is not None:
+                    return [(key, args) for args in batch]
     return None
 
 
@@ -250,7 +281,9 @@ def _strip_tool_call(text: str, tool_name: str) -> str:
             continue
         if obj.get("name") == tool_name:
             return text[:i] + text[i + end:]
-        if len(obj) == 1 and isinstance(obj.get(tool_name), dict):
+        # ``{<tool>: {<args>}}`` or its batched ``{<tool>: [{<args>}, ...]}``
+        # form: the value shape does not matter, the single key names the tool.
+        if len(obj) == 1 and tool_name in obj:
             return text[:i] + text[i + end:]
     return text
 
@@ -333,34 +366,41 @@ def execute_tool_loop(
                 })
             continue
 
-        # No structural tool calls: check for a tool call emitted as inline
+        # No structural tool calls: check for tool call(s) emitted as inline
         # JSON text before returning the content as the final answer.
         content = msg.content
         found = _extract_text_tool_call(content) if content else None
         if (
             found is not None
-            and found[0] in tools
+            and all(name in tools for name, _ in found)
             and text_tool_calls < _MAX_TEXT_TOOL_CALLS
             and offer_tools
         ):
-            tool_name, args = found
-            fn, _ = tools[tool_name]
-            try:
-                result = str(fn(**args))
-                if debug:
-                    print(f"[debug] text tool call '{tool_name}' args={args} result={result}")
-            except Exception as e:
-                result = f"Error: {e}"
-                if debug:
-                    print(f"[debug] text tool call '{tool_name}' raised: {e}")
-            assistant_text = _strip_tool_call(content, tool_name).strip()
+            assistant_text = content
+            for tool_name in dict.fromkeys(name for name, _ in found):
+                assistant_text = _strip_tool_call(assistant_text, tool_name)
+            assistant_text = assistant_text.strip()
             if assistant_text:
                 messages.append({"role": "assistant", "content": assistant_text})
-            messages.append({
-                "role": "tool",
-                "tool_call_id": f"text_{tool_name}",
-                "content": result,
-            })
+
+            # A model may batch several argument sets under one tool name; run
+            # each and feed back one result per call. The ids carry the call
+            # index because providers can reject duplicate tool_call_ids.
+            for index, (tool_name, args) in enumerate(found):
+                fn, _ = tools[tool_name]
+                try:
+                    result = str(fn(**args))
+                    if debug:
+                        print(f"[debug] text tool call '{tool_name}' args={args} result={result}")
+                except Exception as e:
+                    result = f"Error: {e}"
+                    if debug:
+                        print(f"[debug] text tool call '{tool_name}' raised: {e}")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": f"text_{tool_name}_{text_tool_calls}_{index}",
+                    "content": result,
+                })
             text_tool_calls += 1
             continue
 
