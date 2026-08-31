@@ -354,11 +354,21 @@ def execute_tool_loop(
                                     "tool arguments must be a JSON object, got "
                                     f"{raw!r}"
                                 )
-                        result = str(fn(**args))
+                        raw_result = fn(**args)
+                        result = "" if raw_result is None else str(raw_result)
+                        if not result.strip():
+                            result = (
+                                f"Tool '{tc.function.name}' returned no results. "
+                                "The information you requested was not found."
+                            )
                         if debug:
                             print(f"[debug] tool '{tc.function.name}' args={args} result={result}")
                     except Exception as e:
-                        result = f"Error: {e}"
+                        result = (
+                            f"Error: tool '{tc.function.name}' failed: {e}. "
+                            "Proceed without this tool's result using the "
+                            "information you already have."
+                        )
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc.id,
@@ -370,12 +380,61 @@ def execute_tool_loop(
         # JSON text before returning the content as the final answer.
         content = msg.content
         found = _extract_text_tool_call(content) if content else None
-        if (
-            found is not None
-            and all(name in tools for name, _ in found)
-            and text_tool_calls < _MAX_TEXT_TOOL_CALLS
-            and offer_tools
-        ):
+
+        if found is not None:
+            # Unknown tool(s): report the error back (mirroring the structural
+            # branch) so the model can recover, instead of leaking the raw JSON.
+            unknown = [name for name, _ in found if name not in tools]
+            if unknown:
+                messages.append({"role": "assistant", "content": content})
+                for name in unknown:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": f"text_{name}_{text_tool_calls}",
+                        "content": (
+                            f"Error: unknown tool '{name}'. "
+                            f"Available tools: {', '.join(sorted(tools))}. "
+                            "Do not call unavailable tools; proceed with the "
+                            "information you already have."
+                        ),
+                    })
+                    if debug:
+                        print(f"[debug] LLM called unknown text tool '{name}'")
+                text_tool_calls += 1
+                continue
+
+            # Budget exhausted: the call is valid but cannot run. Tell the model
+            # why and force a single final answer without tools, instead of
+            # leaking the raw tool-call JSON as the answer.
+            if not offer_tools or text_tool_calls >= _MAX_TEXT_TOOL_CALLS:
+                reason = (
+                    "the maximum number of tool calls has been reached"
+                    if text_tool_calls >= _MAX_TEXT_TOOL_CALLS
+                    else "the maximum number of iterations has been reached"
+                )
+                if debug:
+                    print(f"[debug] inline tool call not executed ({reason}); forcing final answer")
+                messages.append({"role": "assistant", "content": content})
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        f"Your tool call could not be executed because {reason}. "
+                        "No further tool calls are allowed. Using only the "
+                        "information already gathered, provide your final answer "
+                        "now in the required output format, without any tool calls."
+                    ),
+                })
+                # One final call with tools withheld so the model must answer in
+                # text. Returns immediately: the budget counters are not
+                # advanced here, so continuing would loop without progress.
+                final_kwargs = {"model": model, "messages": messages}
+                if temperature is not None:
+                    final_kwargs["temperature"] = temperature
+                if response_format is not None:
+                    final_kwargs["response_format"] = response_format
+                final = client.chat.completions.create(**final_kwargs)
+                return final.choices[0].message.content or ""
+
             assistant_text = content
             for tool_name in dict.fromkeys(name for name, _ in found):
                 assistant_text = _strip_tool_call(assistant_text, tool_name)
@@ -389,11 +448,21 @@ def execute_tool_loop(
             for index, (tool_name, args) in enumerate(found):
                 fn, _ = tools[tool_name]
                 try:
-                    result = str(fn(**args))
+                    raw_result = fn(**args)
+                    result = "" if raw_result is None else str(raw_result)
+                    if not result.strip():
+                        result = (
+                            f"Tool '{tool_name}' returned no results. "
+                            "The information you requested was not found."
+                        )
                     if debug:
                         print(f"[debug] text tool call '{tool_name}' args={args} result={result}")
                 except Exception as e:
-                    result = f"Error: {e}"
+                    result = (
+                        f"Error: tool '{tool_name}' failed: {e}. "
+                        "Proceed without this tool's result using the "
+                        "information you already have."
+                    )
                     if debug:
                         print(f"[debug] text tool call '{tool_name}' raised: {e}")
                 messages.append({

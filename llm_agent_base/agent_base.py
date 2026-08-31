@@ -89,7 +89,15 @@ class AgentBase:
                 self.load_or_ingest_knowledge()
 
     def register_tool(self, fn: Callable) -> Callable:
-        """Register a Python function as a callable tool. Can be used as a decorator."""
+        """Register a Python function as a callable tool. Can be used as a decorator.
+
+        A tool must return a non-empty, human-readable string. When it finds
+        nothing, it must say so explicitly (e.g. "No matching records found.")
+        rather than returning ``None`` or ``""`` — an empty result leaves the
+        model unable to tell "found nothing" from "the call failed". The tool
+        loop replaces an empty/``None`` result with a generic "no results"
+        message as a safety net, but a tool-specific message is clearer.
+        """
         self._tools[fn.__name__] = (fn, build_tool_schema(fn))
         return fn
 
