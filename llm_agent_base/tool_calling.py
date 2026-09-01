@@ -215,7 +215,9 @@ def build_tool_schema(fn: Callable) -> dict:
     }
 
 
-def _extract_text_tool_call(text: str) -> list[tuple[str, dict]] | None:
+def _extract_text_tool_call(
+    text: str, known_tools=None
+) -> list[tuple[str, dict]] | None:
     """Find inline tool-call JSON object(s) in ``text``.
 
     Recognizes the shapes models emit when they call a tool in prose instead of
@@ -230,10 +232,24 @@ def _extract_text_tool_call(text: str) -> list[tuple[str, dict]] | None:
     :func:`_normalize_tool_arguments`, so variant encodings (a JSON string, a
     list wrapper) are accepted too.
 
+    Both shapes are indistinguishable from ordinary JSON the model might emit as
+    its genuine answer — ``{"result": {...}}`` or ``{"name": "Alice",
+    "arguments": {...}}`` are perfectly valid data. To avoid mistaking such
+    output for a tool call, a match is only reported when the referenced tool is
+    one of ``known_tools``. When ``known_tools`` is ``None`` the parser stays
+    permissive (shape detection only), but callers with a tool registry should
+    always pass it.
+
     Returns a list of ``(tool_name, arguments_dict)`` tuples, or ``None``.
     """
     if not text or "{" not in text:
         return None
+
+    def _is_tool(candidate) -> bool:
+        return isinstance(candidate, str) and (
+            known_tools is None or candidate in known_tools
+        )
+
     decoder = json.JSONDecoder()
     for i, ch in enumerate(text):
         if ch != "{":
@@ -245,13 +261,13 @@ def _extract_text_tool_call(text: str) -> list[tuple[str, dict]] | None:
         if not isinstance(obj, dict):
             continue
         name = obj.get("name")
-        if isinstance(name, str):
+        if "arguments" in obj and _is_tool(name):
             batch = _tool_argument_batch(obj.get("arguments"))
             if batch is not None:
                 return [(name, args) for args in batch]
         if len(obj) == 1:
             key, value = next(iter(obj.items()))
-            if isinstance(key, str):
+            if _is_tool(key):
                 batch = _tool_argument_batch(value)
                 if batch is not None:
                     return [(key, args) for args in batch]
@@ -379,30 +395,11 @@ def execute_tool_loop(
         # No structural tool calls: check for tool call(s) emitted as inline
         # JSON text before returning the content as the final answer.
         content = msg.content
-        found = _extract_text_tool_call(content) if content else None
+        # Only tool calls that name a registered tool are intercepted; genuine
+        # JSON output that merely resembles a tool call is left as the answer.
+        found = _extract_text_tool_call(content, set(tools)) if content else None
 
         if found is not None:
-            # Unknown tool(s): report the error back (mirroring the structural
-            # branch) so the model can recover, instead of leaking the raw JSON.
-            unknown = [name for name, _ in found if name not in tools]
-            if unknown:
-                messages.append({"role": "assistant", "content": content})
-                for name in unknown:
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": f"text_{name}_{text_tool_calls}",
-                        "content": (
-                            f"Error: unknown tool '{name}'. "
-                            f"Available tools: {', '.join(sorted(tools))}. "
-                            "Do not call unavailable tools; proceed with the "
-                            "information you already have."
-                        ),
-                    })
-                    if debug:
-                        print(f"[debug] LLM called unknown text tool '{name}'")
-                text_tool_calls += 1
-                continue
-
             # Budget exhausted: the call is valid but cannot run. Tell the model
             # why and force a single final answer without tools, instead of
             # leaking the raw tool-call JSON as the answer.

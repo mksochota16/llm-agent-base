@@ -17,6 +17,7 @@ pip install llm-agent-base
 - **Conversational chat** — `chat()` maintains conversation history across calls; `reset_conversation()` starts fresh
 - **File attachments** — pass images, PDFs, and text files directly to `ask()`, `run()`, or `chat()` via the `files` parameter
 - **Tool calling** — register plain Python functions as LLM-callable tools; schemas are built automatically from type hints and docstrings, including per-parameter descriptions and enum values
+- **Robust inline tool calls** — handles models that emit tool calls as JSON text (e.g. GLM), including batched and variant-encoded arguments, while gating on the tool registry so genuine JSON output is never mistaken for a malformed call
 - **RAG** — ingest a folder of documents (`.txt`, `.md`, `.json`, `.pdf`) into a FAISS vector index and inject relevant chunks into every prompt
 - **Incremental re-indexing** — edit a document and only that file is re-embedded; unchanged chunks keep their vectors
 - **Knowledge search tool** — when a knowledge base is configured, the agent automatically gains a `search_knowledge` tool (semantic/vector) and a `read_knowledge_files` tool (keyword search returning full file contents); both are optional and independently toggleable
@@ -104,16 +105,20 @@ def search_orders(customer: str, status: Literal["open", "shipped", "cancelled"]
     """
 ```
 
-The tool-calling loop handles both the standard OpenAI `tool_calls` field and the fallback case where a model emits a tool call as inline JSON text in the message content — a behaviour seen on some OpenAI-compatible endpoints (e.g. GLM models). Two inline shapes are recognised:
+The tool-calling loop handles both the standard OpenAI `tool_calls` field and the fallback case where a model emits a tool call as inline JSON text in the message content — a behaviour seen on some OpenAI-compatible endpoints (e.g. GLM models). Both of these inline shapes are recognised:
 
 ```json
 {"name": "get_weather", "arguments": {"city": "Tokyo"}}
 {"get_weather": {"city": "Tokyo"}}
 ```
 
-The second form — the tool name as the single top-level key, arguments as the nested object — is also produced by GLM models. When an inline call is detected and the tool name is registered, the tool is executed, the result is fed back, and the loop continues exactly as with a structural call. Unknown tool names and non-tool JSON are returned unchanged. A safety cap of 5 consecutive text-emitted calls prevents infinite loops.
+The second form — the tool name as the single top-level key, arguments as the nested object — is also produced by GLM models. Either shape may **batch** several calls to the same tool by supplying a list of argument objects (`{"get_weather": [{"city": "Tokyo"}, {"city": "Paris"}]}`); each is executed and fed back with a distinct id, and a batch counts as one round against the safety cap. The arguments payload is also normalised across common variants — a single-element list wrapper (`[{"city": "Tokyo"}]`) or a double-encoded JSON string — so a recoverable call is not silently dropped.
 
-The loop is bounded by `max_iterations` (default 10). Once the budget is spent, the tools are withheld from the request so the model has to answer in text — the loop always terminates and always returns a string, even against a model that would otherwise keep calling tools forever.
+Crucially, an inline call is only intercepted when its tool name matches a **registered** tool. Because both shapes are indistinguishable from ordinary JSON a model might emit as its genuine answer (`{"result": {...}}` or `{"name": "Alice", "arguments": {...}}`), gating on the tool registry ensures real JSON output is returned unchanged rather than mistaken for a malformed tool call. When a call *is* detected, the tool runs, the result is fed back, and the loop continues exactly as with a structural call.
+
+Tool results are made actionable for the model: a tool that raises gets an error message naming the tool and instructing the model to proceed, and a tool that returns `None` or an empty string is reported as an explicit "no results" message so the model never confuses "found nothing" with "the call failed" — for both inline and structural calls.
+
+The loop is bounded by `max_iterations` (default 10) and a safety cap of 5 consecutive text-emitted calls. Once either budget is spent, the tools are withheld and the model is told to give a final answer in text — so even a model that would otherwise keep calling tools forever always terminates with a real answer instead of leaking its last tool-call JSON. The loop always returns a string.
 
 ```python
 agent = AgentBase(..., max_iterations=25)  # allow longer tool chains
