@@ -62,9 +62,20 @@ class AgentBase:
         max_iterations: int = _MAX_ITERATIONS,
         max_history_messages: Optional[int] = None,
         debug: bool = False,
+        embedding_llm_config: Optional[LLMConnectionConfig] = None,
     ):
+        if embedding_llm_config is not None and not knowledge_folder_path:
+            raise ValueError(
+                "embedding_llm_config was provided but knowledge_folder_path "
+                "was not — there is no knowledge base to embed for."
+            )
         self.system_prompt = system_prompt
         self.llm_config = llm_config
+        # Connection used for all knowledge-base embedding calls (ingest, sync,
+        # retrieval). Defaults to the chat config; None when there is no KB.
+        self.knowledge_llm_config: Optional[LLMConnectionConfig] = (
+            (embedding_llm_config or llm_config) if knowledge_folder_path else None
+        )
         self.knowledge_top_k = knowledge_top_k
         self.knowledge_min_score = knowledge_min_score
         self.knowledge_file_max_chars = knowledge_file_max_chars
@@ -81,7 +92,7 @@ class AgentBase:
         if knowledge_folder_path:
             self._kb = KnowledgeBase(
                 folder_path=knowledge_folder_path,
-                llm_config=llm_config,
+                llm_config=self.knowledge_llm_config,
                 index_dir=knowledge_index_dir,
             )
             self._register_knowledge_tool(knowledge_search_tool, knowledge_file_tool)

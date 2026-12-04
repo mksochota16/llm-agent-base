@@ -259,6 +259,30 @@ summary = agent.sync_knowledge()
 
 Embeddings are sent in batches (100 chunks per request by default), so a first-time ingest of 1 000 chunks is 10 requests rather than 1 000.
 
+#### Embedding through a different provider
+
+By default the knowledge base embeds through the same endpoint as the chat model. If your chat models come from several providers but only one of them serves the embedding model, pass `embedding_llm_config`. Ingest, sync and retrieval then all go to that endpoint, while chat completions keep using `llm_config`:
+
+```python
+EMBEDDING_CONFIG = LLMConnectionConfig(
+    model="emb-1",
+    base_url="https://a.example/api",   # the embedding provider's endpoint
+    api_key="sk-a",
+    embedding_model="emb-1",
+)
+
+agent = AgentBase(
+    system_prompt="You are a product assistant.",
+    llm_config=chat_config,              # any provider, chat-only ones included
+    knowledge_folder_path="knowledge",
+    embedding_llm_config=EMBEDDING_CONFIG,
+)
+```
+
+The knowledge base reads only `embedding_model`, `base_url` and `api_key` (plus retry and timeout settings) from this config. The resolved config is available as `agent.knowledge_llm_config`. Passing `embedding_llm_config` without `knowledge_folder_path` raises `ValueError`.
+
+Agents that share one index directory should all use the same embedding config. Vectors from different embedding models can't be compared.
+
 #### Filtering weak matches
 
 `retrieve` returns chunks in similarity order, each carrying its cosine similarity in `score`. By default it always returns `knowledge_top_k` chunks, even when none are actually relevant. Set `knowledge_min_score` to drop weak matches instead:
@@ -410,6 +434,7 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `knowledge_search_tool` | `bool` | `True` | Register the `search_knowledge` semantic vector search tool |
 | `knowledge_file_tool` | `bool` | `True` | Register the `read_knowledge_files` keyword file search tool |
 | `knowledge_file_max_chars` | `int` | `20000` | Max characters `read_knowledge_files` may return in one result |
+| `embedding_llm_config` | `LLMConnectionConfig \| None` | `None` | Separate connection for knowledge-base embeddings (defaults to `llm_config`); requires `knowledge_folder_path` |
 | `max_iterations` | `int` | `10` | Max tool-calling rounds before a final answer is forced |
 | `max_history_messages` | `int \| None` | `None` | Cap on stored `chat()` history; oldest turns are dropped (unlimited when `None`) |
 | `debug` | `bool` | `False` | Print tool calls and retrievals to stdout |
