@@ -56,16 +56,18 @@ class RunResult:
     - ``"tool_call_limit"``: the answer was forced after too many inline tool
       calls, or by ``RunLimits.max_tool_calls``
     - ``"token_limit"``, ``"time_limit"``: the answer was forced by ``RunLimits``
+    - ``"paused"``: there is no answer yet; ``state`` waits for ``agent.resume()``
     """
 
     text: str
     stop_reason: Literal[
-        "completed", "length", "max_iterations", "tool_call_limit", "token_limit", "time_limit"
+        "completed", "length", "max_iterations", "tool_call_limit", "token_limit", "time_limit", "paused"
     ] = "completed"
     usage: Usage = field(default_factory=Usage)
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     llm_calls: int = 0
     parsed: Any = None
+    state: Any = None  # a RunState when paused
 
     def __str__(self) -> str:
         return self.text

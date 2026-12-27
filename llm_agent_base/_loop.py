@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from ._drivers import Emit, Invoke, LLMRequest, Loop
-from .approval import ApprovalHandler, needs_approval
+from ._scope import ToolScope
+from .approval import PAUSE, ApprovalHandler, needs_approval
 from .limits import RunLimits, estimate_tokens
 from .output import OutputSpec, OutputValidationError
 from .results import AgentHooks, StreamEvent, ToolCall, ToolCallRecord
@@ -41,6 +42,9 @@ class LoopConfig:
     output: Optional[OutputSpec] = None
     approval_handler: Optional[ApprovalHandler] = None
     limits: Optional[RunLimits] = None
+    checkpoint: Optional[Callable[[RunState], Any]] = None
+    # Running inside a tool of another agent.
+    nested: bool = False
 
 
 def _parse_structural_arguments(raw: Any) -> tuple[dict, Optional[str]]:
@@ -58,7 +62,8 @@ def _parse_structural_arguments(raw: Any) -> tuple[dict, Optional[str]]:
     return args, None
 
 
-def _denial(name: str, verdict: Any) -> tuple[str, str]:
+def denial(name: str, verdict: Any) -> tuple[str, str]:
+    """Outcome of a call that was not approved."""
     reason = f" Reason: {verdict}" if isinstance(verdict, str) and verdict.strip() else ""
     return "denied", (
         f"Error: the call to tool '{name}' was denied and did not run.{reason} "
@@ -79,15 +84,23 @@ class ToolLoop:
         self.result = state.result
         self.hooks = config.hooks or AgentHooks()
         self._mark = time.monotonic()
+        # By id(); holds on to the calls so that an id() cannot be reused.
+        self._announced: dict[int, PendingCall] = {}
 
     def run(self) -> Loop:
         config, state, result = self.config, self.state, self.result
         schemas = [schema for _, schema in config.tools.values()]
+        result.stop_reason = "completed"  # a resumed state still says "paused"
         if config.single_call:
             state.forced = "completed"
 
         while True:
-            yield from self._run_pending()
+            if (yield from self._run_pending()):
+                result.text = ""
+                result.stop_reason = "paused"
+                self._tick()
+                result.state = state.copy()
+                return result
             self._apply_limits()
 
             offer_tools = bool(schemas) and state.forced is None and state.iterations < config.max_iterations
@@ -119,10 +132,11 @@ class ToolLoop:
                 # That is tolerated for a while, but must not go on forever.
                 if state.overtime > _MAX_OVERTIME_ROUNDS:
                     self._refuse(msg.tool_calls)
-                    continue
-                for call in msg.tool_calls:
-                    args, error = _parse_structural_arguments(call.function.arguments)
-                    self._add_pending(PendingCall(call.id, call.function.name, args, bad_arguments=error))
+                else:
+                    for call in msg.tool_calls:
+                        args, error = _parse_structural_arguments(call.function.arguments)
+                        self._add_pending(PendingCall(call.id, call.function.name, args, bad_arguments=error))
+                yield from self._checkpoint()
                 continue
 
             # No structural tool calls: check for tool call(s) emitted as inline
@@ -136,10 +150,12 @@ class ToolLoop:
             )
             if found is not None:
                 self._accept_inline(content, found, offer_tools)
+                yield from self._checkpoint()
                 continue
 
             result.text = content or ""
             if not self._check_answer(result.text):
+                yield from self._checkpoint()
                 continue
             if held := result.text[request.streamed_chars:]:
                 yield Emit(StreamEvent("text", text=held))
@@ -150,6 +166,17 @@ class ToolLoop:
             elif schemas and not offer_tools:
                 result.stop_reason = "max_iterations"
             return result
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        self.state.elapsed += now - self._mark
+        self._mark = now
+
+    def _checkpoint(self):
+        """Hand the current state to the user's function; its errors abort the run."""
+        if self.config.checkpoint is not None:
+            self._tick()
+            yield Invoke(self.config.checkpoint, (self.state.copy(),))
 
     # ------------------------------------------------------------------
     # Model requests
@@ -189,9 +216,7 @@ class ToolLoop:
         limits = self.config.limits
         if limits is None:
             return None
-        now = time.monotonic()
-        self.state.elapsed += now - self._mark
-        self._mark = now
+        self._tick()
         if limits.max_total_tokens and self.result.usage.total_tokens >= limits.max_total_tokens:
             return "token_limit"
         if limits.max_seconds and self.state.elapsed >= limits.max_seconds:
@@ -227,7 +252,12 @@ class ToolLoop:
         limits = self.config.limits
         if limits is not None and limits.max_tool_calls:
             if len(self.result.tool_calls) + len(self.state.pending) >= limits.max_tool_calls:
-                call.preset = _denial(call.name, "the tool call limit for this task has been reached")
+                call.preset = denial(call.name, "the tool call limit for this task has been reached")
+        # A decision names a call by id, so it must never match two of them.
+        taken = {other.id for other in self.state.pending}
+        call.id = str(call.tool_call_id or "call")
+        while call.id in taken:
+            call.id += f"#{len(taken)}"
         self.state.pending.append(call)
 
     def _refuse(self, calls: list) -> None:
@@ -287,12 +317,17 @@ class ToolLoop:
         state.text_tool_calls += 1
 
     def _run_pending(self):
-        """Work through the requested tool calls, one after another."""
+        """Work through the requested tool calls; return True if one has to wait."""
+        self._flush()  # results saved in a state that is being resumed
         while self.state.pending:
             call = self.state.pending[0]
             yield from self._prepare_call(call)
+            if call.status == "paused":
+                return True
             yield from self._execute_call(call)
             self._flush()
+            yield from self._checkpoint()
+        return False
 
     def _tool(self, name: str) -> Optional[Callable]:
         # Looked up late: a tool may register another one during the run.
@@ -301,16 +336,25 @@ class ToolLoop:
     def _prepare_call(self, call: PendingCall):
         """Announce the call and settle whether it may run."""
         request = ToolCall(call.name, call.arguments)
-        self.hooks.on_tool_start(request)
-        yield Emit(StreamEvent("tool_start", call=request))
+        if id(call) not in self._announced:
+            self._announced[id(call)] = call
+            self.hooks.on_tool_start(request)
+            yield Emit(StreamEvent("tool_start", call=request))
+        if call.status == "ready":  # decided before the run was resumed
+            return
         fn = self._tool(call.name)
         if call.preset is None and call.bad_arguments is None and fn is not None and needs_approval(fn):
             handler = self.config.approval_handler
             # Not guarded: an exception in the handler must abort the run, not
             # be mistaken for a tool failure.
             verdict = False if handler is None else (yield Invoke(handler, (request,)))
+            if verdict is PAUSE and self.config.nested:
+                verdict = "it needs a person's approval, which is not possible in a delegated task"
+            if verdict is PAUSE:
+                call.status = "paused"
+                return
             if verdict is not True:
-                call.preset = _denial(call.name, verdict)
+                call.preset = denial(call.name, verdict)
         call.status = "ready"
 
     def _settled(self, call: PendingCall) -> Optional[tuple[str, str]]:
@@ -325,12 +369,13 @@ class ToolLoop:
             yield from self._finish_call(call, *settled)
             return
         call.status = "started"
+        yield from self._checkpoint()
         value = error = None
         started = time.perf_counter()
         try:
             if call.bad_arguments is not None:
                 raise TypeError(call.bad_arguments)
-            value = yield Invoke(self._tool(call.name), kwargs=call.arguments)
+            value = yield Invoke(self._tool(call.name), kwargs=call.arguments, scope=ToolScope())
         except Exception as e:
             error = e
         yield from self._conclude_call(call, value, error, time.perf_counter() - started)
@@ -373,7 +418,7 @@ class ToolLoop:
                 self._print_call(call)
             self.state.messages.append({
                 "role": "tool",
-                "tool_call_id": call.id,
+                "tool_call_id": call.tool_call_id,
                 "content": call.record.result,
             })
 

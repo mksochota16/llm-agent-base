@@ -3,8 +3,17 @@ from typing import Any, Callable, Optional
 
 from .results import ToolCall
 
-# Receives the requested call. Returning exactly True approves it, a string
-# denies it with that reason, and anything else denies it.
+class _Pause:
+    def __repr__(self) -> str:
+        return "PAUSE"
+
+
+# Returned by an approval handler to end the run for now and decide later.
+PAUSE = _Pause()
+
+# Receives the requested call. Returning exactly True approves it, PAUSE stops
+# the run until agent.resume() supplies a decision, a string denies the call
+# with that reason, and anything else denies it.
 ApprovalHandler = Callable[[ToolCall], Any]
 
 _MARKER = "__requires_approval__"

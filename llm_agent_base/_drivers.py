@@ -6,9 +6,11 @@ raised at the ``yield``. This lets one loop serve sync, async and streaming use.
 """
 import asyncio
 import inspect
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Generator, Iterator
+from typing import Any, AsyncIterator, Callable, Generator, Iterator, Optional
 
+from ._scope import ToolScope, current_scope
 from ._streaming import ResponseAssembler
 from .results import RunResult, StreamEvent
 
@@ -26,11 +28,13 @@ class LLMRequest:
 
 @dataclass
 class Invoke:
-    """Call user code (a tool or approval handler); resumed with its result."""
+    """Call user code (such as a tool or handler); resumed with its result."""
 
     fn: Callable
     args: tuple = ()
     kwargs: dict = field(default_factory=dict)
+    # Set for tools, so that agents running inside can tell.
+    scope: Optional[ToolScope] = None
 
 
 @dataclass
@@ -43,8 +47,21 @@ class Emit:
 Loop = Generator[Any, Any, RunResult]
 
 
+@contextmanager
+def _entered(scope: Optional[ToolScope]):
+    if scope is None:
+        yield
+        return
+    token = current_scope.set(scope)
+    try:
+        yield
+    finally:
+        current_scope.reset(token)
+
+
 def _invoke(effect: Invoke) -> Any:
-    value = effect.fn(*effect.args, **effect.kwargs)
+    with _entered(effect.scope):
+        value = effect.fn(*effect.args, **effect.kwargs)
     if inspect.iscoroutine(value):
         value.close()
         name = getattr(effect.fn, "__name__", repr(effect.fn))
@@ -53,6 +70,12 @@ def _invoke(effect: Invoke) -> Any:
 
 
 async def _invoke_async(effect: Invoke) -> Any:
+    # Worker threads inherit the scope, as to_thread copies the context.
+    with _entered(effect.scope):
+        return await _call_async(effect)
+
+
+async def _call_async(effect: Invoke) -> Any:
     fn = effect.fn
     if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
         return await fn(*effect.args, **effect.kwargs)

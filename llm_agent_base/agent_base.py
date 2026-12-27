@@ -7,14 +7,15 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Union
 
 from ._drivers import Loop, drive_async, drive_sync, stream_async, stream_sync
-from ._loop import LoopConfig, ToolLoop
+from ._loop import LoopConfig, ToolLoop, denial
+from ._scope import current_scope
 from .approval import ApprovalHandler, check_approval_handler
 from .knowledge_base import DocumentChunk, KnowledgeBase
 from .limits import RunLimits
 from .llm_connection_config import LLMConnectionConfig
 from .output import OutputSpec
 from .results import AgentHooks, RunResult, StreamEvent
-from .state import RunState
+from .state import RunPaused, RunState, digest
 from .tool_calling import _MAX_ITERATIONS, build_tool_schema
 
 # Tool name -> (callable, JSON schema)
@@ -80,6 +81,13 @@ def _build_user_content(
     return parts
 
 
+def _text(result: RunResult) -> str:
+    """The answer, or :class:`RunPaused` when there is none yet."""
+    if result.stop_reason == "paused":
+        raise RunPaused(result.state)
+    return result.text
+
+
 class AgentBase:
     def __init__(
         self,
@@ -105,6 +113,7 @@ class AgentBase:
         output_retries: int = 2,
         approval_handler: Optional[ApprovalHandler] = None,
         limits: Optional[RunLimits] = None,
+        checkpoint: Optional[Callable[[RunState], Any]] = None,
     ):
         if embedding_llm_config is not None and not knowledge_folder_path:
             raise ValueError(
@@ -138,6 +147,7 @@ class AgentBase:
         self.hooks = hooks
         self.approval_handler = approval_handler
         self.limits = limits
+        self.checkpoint = checkpoint
         self.output_retries = output_retries
         self._output = OutputSpec(output_type) if output_type is not None else None
         self._client = llm_config.build_client()
@@ -375,7 +385,19 @@ class AgentBase:
             {"role": "user", "content": content},
         ]
 
-    def _loop(self, messages: list, tools: ToolDict) -> Loop:
+    def _new_state(self, prompt: str, files: Optional[list[str]], kind: str = "run") -> RunState:
+        """Read everything the run needs and set up its initial state."""
+        history = self._conversation_messages if kind == "chat" else []
+        messages = self._build_messages(prompt, files, history)
+        state = RunState(
+            messages, kind=kind, user_index=len(messages) - 1, output_retries=self.output_retries
+        )
+        if kind == "chat" and (self.checkpoint is not None or self.approval_handler is not None):
+            state.history_digest = digest(messages[1:-1])
+        return state
+
+    def _loop(self, state: RunState, tools: ToolDict) -> Loop:
+        state.tool_names = list(tools)
         config = LoopConfig(
             self.llm_config.model,
             tools,
@@ -387,10 +409,12 @@ class AgentBase:
             output=self._output,
             approval_handler=self.approval_handler,
             limits=self.limits,
+            checkpoint=self.checkpoint,
+            nested=current_scope.get() is not None,
         )
-        return ToolLoop(config, RunState(messages, output_retries=self.output_retries)).run()
+        return ToolLoop(config, state).run()
 
-    def _single_call(self, messages: list) -> Loop:
+    def _single_call(self, state: RunState) -> Loop:
         """Like :meth:`_loop`, for ``ask()``: one answer, and no run features."""
         config = LoopConfig(
             self.llm_config.model,
@@ -402,7 +426,68 @@ class AgentBase:
             single_call=True,
             output=self._output,
         )
-        return ToolLoop(config, RunState(messages, output_retries=self.output_retries)).run()
+        return ToolLoop(config, state).run()
+
+    def _finish(self, state: RunState, result: RunResult) -> None:
+        """Add a completed chat turn to the conversation history."""
+        if state.kind == "chat" and result.stop_reason != "paused":
+            self._remember(state.messages[state.user_index], result.text)
+
+    def _reopen(
+        self,
+        state: RunState,
+        decisions: Optional[dict[str, Any]],
+        extra_tools: Optional[ToolDict],
+        rerun_interrupted: bool,
+    ) -> tuple[RunState, ToolDict]:
+        """Check a saved state against this agent and apply the decisions."""
+        tools = self._merge_tools(extra_tools)
+        missing = [name for name in state.tool_names if name not in tools]
+        if missing:
+            raise ValueError(f"cannot resume: the run uses tools this agent does not have: {missing}")
+        state = state.copy()  # the caller's copy stays usable for another attempt
+
+        waiting = {call.id: call for call in state.awaiting_approval}
+        for call_id, verdict in (decisions or {}).items():
+            if call_id not in waiting:
+                raise ValueError(f"no call with id '{call_id}' is waiting for approval; waiting: {list(waiting)}")
+            call = waiting[call_id]
+            if verdict is not True:
+                call.preset = denial(call.name, verdict)
+            call.status = "ready"
+        for call in state.pending:
+            if call.status == "started" and rerun_interrupted:
+                call.status = "waiting"
+            elif call.status == "started":
+                call.preset = ("error", (
+                    f"Error: tool '{call.name}' was interrupted and its outcome is unknown. "
+                    "It may or may not have taken effect. Check before repeating it."
+                ))
+                call.status = "ready"
+
+        if state.kind == "chat":
+            if not self._conversation_messages:
+                self._conversation_messages = state.messages[1:state.user_index]
+            elif digest(self._conversation_messages) != state.history_digest:
+                raise ValueError(
+                    "cannot resume: this agent's conversation has changed since the run was saved. "
+                    "Resume on a new agent, or call reset_conversation() first."
+                )
+        return state, tools
+
+    def _stream(self, state: RunState, tools: ToolDict) -> Iterator[StreamEvent]:
+        return stream_sync(
+            self._client, self._loop(state, tools), self.llm_config.stream_usage,
+            lambda result: self._finish(state, result),
+        )
+
+    def _astream(self, state: RunState, tools: ToolDict) -> AsyncIterator[StreamEvent]:
+        # Callers wrap this in aclosing(), to release the connection at once if
+        # the consumer stops early.
+        return stream_async(
+            self._async_client(), self._loop(state, tools), self.llm_config.stream_usage,
+            lambda result: self._finish(state, result),
+        )
 
     def _async_client(self):
         # Pooled connections belong to the event loop that opened them, so a
@@ -415,9 +500,9 @@ class AgentBase:
             self._async_clients[loop] = self.llm_config.build_async_client()
         return self._async_clients[loop]
 
-    async def _build_messages_async(self, prompt: str, files: Optional[list[str]], history: list) -> list:
+    async def _new_state_async(self, prompt: str, files: Optional[list[str]], kind: str = "run") -> RunState:
         # Retrieval and file reads block, so keep them off the event loop.
-        return await asyncio.to_thread(self._build_messages, prompt, files, history)
+        return await asyncio.to_thread(self._new_state, prompt, files, kind)
 
     def _remember(self, user_message: dict, response: str) -> None:
         self._conversation_messages.append(user_message)
@@ -436,7 +521,7 @@ class AgentBase:
         ``build_tool_schema``) offered to the model for this call only. A name
         that is already registered on the agent raises ``ValueError``.
         """
-        return self.chat_detailed(message, files, extra_tools).text
+        return _text(self.chat_detailed(message, files, extra_tools))
 
     def chat_detailed(
         self,
@@ -446,10 +531,9 @@ class AgentBase:
     ) -> RunResult:
         """Like :meth:`chat`, returning a :class:`RunResult`."""
         tools = self._merge_tools(extra_tools)
-        messages = self._build_messages(message, files, self._conversation_messages)
-        user_message = messages[-1]
-        result = drive_sync(self._client, self._loop(messages, tools))
-        self._remember(user_message, result.text)
+        state = self._new_state(message, files, "chat")
+        result = drive_sync(self._client, self._loop(state, tools))
+        self._finish(state, result)
         return result
 
     def _trim_history(self) -> None:
@@ -475,8 +559,8 @@ class AgentBase:
 
     def ask_detailed(self, prompt: str, files: Optional[list[str]] = None) -> RunResult:
         """Like :meth:`ask`, returning a :class:`RunResult`."""
-        messages = self._build_messages(prompt, files, [])
-        return drive_sync(self._client, self._single_call(messages))
+        state = self._new_state(prompt, files)
+        return drive_sync(self._client, self._single_call(state))
 
     def run(
         self,
@@ -490,7 +574,7 @@ class AgentBase:
         ``build_tool_schema``) offered to the model for this call only. A name
         that is already registered on the agent raises ``ValueError``.
         """
-        return self.run_detailed(prompt, files, extra_tools).text
+        return _text(self.run_detailed(prompt, files, extra_tools))
 
     def run_detailed(
         self,
@@ -500,10 +584,47 @@ class AgentBase:
     ) -> RunResult:
         """Like :meth:`run`, returning a :class:`RunResult`."""
         tools = self._merge_tools(extra_tools)
-        messages = self._build_messages(prompt, files, [])
-        return drive_sync(self._client, self._loop(messages, tools))
+        state = self._new_state(prompt, files)
+        return drive_sync(self._client, self._loop(state, tools))
+
+    def resume(
+        self,
+        state: RunState,
+        decisions: Optional[dict[str, Any]] = None,
+        extra_tools: Optional[ToolDict] = None,
+        rerun_interrupted: bool = False,
+    ) -> RunResult:
+        """Continue a run that paused for approval, or one saved by ``checkpoint``.
+
+        ``decisions`` maps the ids in ``state.awaiting_approval`` to ``True`` or,
+        as for approval handlers, to anything else to deny the call. Calls left
+        undecided go to the ``approval_handler`` again.
+
+        Tools that already finished are not run again. One that was cut off half
+        way is reported to the model as having an unknown outcome, unless
+        ``rerun_interrupted`` is set because all tools are safe to repeat.
+
+        The agent must offer the same tools as the one that started the run;
+        ``extra_tools`` have to be passed again. A resumed chat needs the same
+        conversation history, or none, in which case it is restored.
+        """
+        state, tools = self._reopen(state, decisions, extra_tools, rerun_interrupted)
+        result = drive_sync(self._client, self._loop(state, tools))
+        self._finish(state, result)
+        return result
 
     # Streaming: the same calls, reported event by event.
+
+    def resume_stream(
+        self,
+        state: RunState,
+        decisions: Optional[dict[str, Any]] = None,
+        extra_tools: Optional[ToolDict] = None,
+        rerun_interrupted: bool = False,
+    ) -> Iterator[StreamEvent]:
+        """Like :meth:`resume`, yielding events as :meth:`run_stream` does."""
+        state, tools = self._reopen(state, decisions, extra_tools, rerun_interrupted)
+        yield from self._stream(state, tools)
 
     def run_stream(
         self,
@@ -517,10 +638,8 @@ class AgentBase:
         Nothing happens until the returned iterator is consumed.
         """
         tools = self._merge_tools(extra_tools)
-        messages = self._build_messages(prompt, files, [])
-        yield from stream_sync(
-            self._client, self._loop(messages, tools), self.llm_config.stream_usage, lambda result: None
-        )
+        state = self._new_state(prompt, files)
+        yield from self._stream(state, tools)
 
     def chat_stream(
         self,
@@ -534,12 +653,8 @@ class AgentBase:
         a stream that is abandoned early leaves no trace in it.
         """
         tools = self._merge_tools(extra_tools)
-        messages = self._build_messages(message, files, self._conversation_messages)
-        user_message = messages[-1]
-        yield from stream_sync(
-            self._client, self._loop(messages, tools), self.llm_config.stream_usage,
-            lambda result: self._remember(user_message, result.text),
-        )
+        state = self._new_state(message, files, "chat")
+        yield from self._stream(state, tools)
 
     # Async: each method mirrors the one without the leading "a". Async tools
     # are awaited; sync tools run in a worker thread.
@@ -551,7 +666,7 @@ class AgentBase:
         extra_tools: Optional[ToolDict] = None,
     ) -> str:
         """Async version of :meth:`run`."""
-        return (await self.arun_detailed(prompt, files, extra_tools)).text
+        return _text(await self.arun_detailed(prompt, files, extra_tools))
 
     async def arun_detailed(
         self,
@@ -561,8 +676,8 @@ class AgentBase:
     ) -> RunResult:
         """Async version of :meth:`run_detailed`."""
         tools = self._merge_tools(extra_tools)
-        messages = await self._build_messages_async(prompt, files, [])
-        return await drive_async(self._async_client(), self._loop(messages, tools))
+        state = await self._new_state_async(prompt, files)
+        return await drive_async(self._async_client(), self._loop(state, tools))
 
     async def achat(
         self,
@@ -571,7 +686,7 @@ class AgentBase:
         extra_tools: Optional[ToolDict] = None,
     ) -> str:
         """Async version of :meth:`chat`."""
-        return (await self.achat_detailed(message, files, extra_tools)).text
+        return _text(await self.achat_detailed(message, files, extra_tools))
 
     async def achat_detailed(
         self,
@@ -581,10 +696,9 @@ class AgentBase:
     ) -> RunResult:
         """Async version of :meth:`chat_detailed`."""
         tools = self._merge_tools(extra_tools)
-        messages = await self._build_messages_async(message, files, self._conversation_messages)
-        user_message = messages[-1]
-        result = await drive_async(self._async_client(), self._loop(messages, tools))
-        self._remember(user_message, result.text)
+        state = await self._new_state_async(message, files, "chat")
+        result = await drive_async(self._async_client(), self._loop(state, tools))
+        self._finish(state, result)
         return result
 
     async def aask(self, prompt: str, files: Optional[list[str]] = None) -> str:
@@ -593,8 +707,8 @@ class AgentBase:
 
     async def aask_detailed(self, prompt: str, files: Optional[list[str]] = None) -> RunResult:
         """Async version of :meth:`ask_detailed`."""
-        messages = await self._build_messages_async(prompt, files, [])
-        return await drive_async(self._async_client(), self._single_call(messages))
+        state = await self._new_state_async(prompt, files)
+        return await drive_async(self._async_client(), self._single_call(state))
 
     async def arun_stream(
         self,
@@ -604,12 +718,8 @@ class AgentBase:
     ) -> AsyncIterator[StreamEvent]:
         """Async version of :meth:`run_stream`."""
         tools = self._merge_tools(extra_tools)
-        messages = await self._build_messages_async(prompt, files, [])
-        # aclosing: release the connection at once if the consumer stops early.
-        async with aclosing(stream_async(
-            self._async_client(), self._loop(messages, tools), self.llm_config.stream_usage,
-            lambda result: None,
-        )) as events:
+        state = await self._new_state_async(prompt, files)
+        async with aclosing(self._astream(state, tools)) as events:
             async for event in events:
                 yield event
 
@@ -621,12 +731,33 @@ class AgentBase:
     ) -> AsyncIterator[StreamEvent]:
         """Async version of :meth:`chat_stream`."""
         tools = self._merge_tools(extra_tools)
-        messages = await self._build_messages_async(message, files, self._conversation_messages)
-        user_message = messages[-1]
-        # aclosing: release the connection at once if the consumer stops early.
-        async with aclosing(stream_async(
-            self._async_client(), self._loop(messages, tools), self.llm_config.stream_usage,
-            lambda result: self._remember(user_message, result.text),
-        )) as events:
+        state = await self._new_state_async(message, files, "chat")
+        async with aclosing(self._astream(state, tools)) as events:
+            async for event in events:
+                yield event
+
+    async def aresume(
+        self,
+        state: RunState,
+        decisions: Optional[dict[str, Any]] = None,
+        extra_tools: Optional[ToolDict] = None,
+        rerun_interrupted: bool = False,
+    ) -> RunResult:
+        """Async version of :meth:`resume`."""
+        state, tools = self._reopen(state, decisions, extra_tools, rerun_interrupted)
+        result = await drive_async(self._async_client(), self._loop(state, tools))
+        self._finish(state, result)
+        return result
+
+    async def aresume_stream(
+        self,
+        state: RunState,
+        decisions: Optional[dict[str, Any]] = None,
+        extra_tools: Optional[ToolDict] = None,
+        rerun_interrupted: bool = False,
+    ) -> AsyncIterator[StreamEvent]:
+        """Async version of :meth:`resume_stream`."""
+        state, tools = self._reopen(state, decisions, extra_tools, rerun_interrupted)
+        async with aclosing(self._astream(state, tools)) as events:
             async for event in events:
                 yield event
