@@ -153,6 +153,25 @@ print(agent.run("What is the weather in Tokyo and what is 10 + 20?"))
 agent.register_tool(get_weather)
 ```
 
+#### Per-call tools
+
+Registered tools live as long as the agent. For tools bound to runtime state, such as a search over the files uploaded for one request, pass `extra_tools` to `run()` or `chat()`. It maps each tool name to a `(callable, schema)` pair:
+
+```python
+from llm_agent_base import build_tool_schema
+
+def search_attachments(query: str) -> str:
+    """Search the files uploaded with this request."""
+    return upload_store.search(query)
+
+agent.run(
+    "What does the uploaded report say about latency?",
+    extra_tools={"search_attachments": (search_attachments, build_tool_schema(search_attachments))},
+)
+```
+
+Extra tools are offered for that call only and never stored on the agent, so concurrent `run()` calls on one agent can each carry their own. With `chat()`, pass them again on every turn that needs them. A name that is already registered raises `ValueError`. `ask()` does no tool calling and has no such parameter.
+
 ### Conversational chat
 
 `chat()` works like `run()` — knowledge retrieval and tool calling are both active — but it accumulates the conversation history across calls so the LLM retains context between turns. Call `reset_conversation()` to wipe the history and start a new session.
@@ -358,6 +377,14 @@ agent.chat("Here's our codebase overview.", files=["overview.md"])
 agent.chat("Which module handles authentication?")
 ```
 
+Attachments are inlined whole by default, so a very large file can overflow the model's context window. Set `attachment_budget_chars` as a safety net: any text or PDF attachment longer than that keeps only its beginning and end, with a `[... FILE '<name>' TRUNCATED BY llm-agent-base: ...]` marker in between.
+
+```python
+agent = AgentBase(..., attachment_budget_chars=200_000)
+```
+
+The limit applies to each file separately, not to the whole message, and the marker is added on top of it. Images are never truncated.
+
 ### Agent pipelines
 
 Chain agents so the output of one becomes the input of the next:
@@ -437,13 +464,14 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `embedding_llm_config` | `LLMConnectionConfig \| None` | `None` | Separate connection for knowledge-base embeddings (defaults to `llm_config`); requires `knowledge_folder_path` |
 | `max_iterations` | `int` | `10` | Max tool-calling rounds before a final answer is forced |
 | `max_history_messages` | `int \| None` | `None` | Cap on stored `chat()` history; oldest turns are dropped (unlimited when `None`) |
+| `attachment_budget_chars` | `int \| None` | `None` | Max characters inlined per text/PDF attachment; longer files keep only their head and tail (unlimited when `None`) |
 | `debug` | `bool` | `False` | Print tool calls and retrievals to stdout |
 
 | Method | Description |
 |---|---|
 | `ask(prompt, files)` | Single LLM call with optional knowledge retrieval; no tool calling |
-| `run(prompt, files)` | Full agentic loop — knowledge retrieval + tool calling until text response |
-| `chat(message, files)` | Like `run()` but accumulates conversation history across calls |
+| `run(prompt, files, extra_tools)` | Full agentic loop — knowledge retrieval + tool calling until text response; `extra_tools` apply to this call only |
+| `chat(message, files, extra_tools)` | Like `run()` but accumulates conversation history across calls |
 | `reset_conversation()` | Clear the stored conversation history |
 | `register_tool(fn)` | Register a function as a tool; usable as a decorator |
 | `ingest_knowledge(save)` | Parse, embed, and index documents in `knowledge_folder_path` |
