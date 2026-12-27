@@ -10,6 +10,7 @@ from ._drivers import Loop, drive_async, drive_sync, stream_async, stream_sync
 from ._loop import LoopConfig, ToolLoop, denial
 from ._scope import current_scope
 from .approval import ApprovalHandler, check_approval_handler
+from .context import ContextPolicy
 from .knowledge_base import DocumentChunk, KnowledgeBase
 from .limits import RunLimits
 from .llm_connection_config import LLMConnectionConfig
@@ -114,6 +115,7 @@ class AgentBase:
         approval_handler: Optional[ApprovalHandler] = None,
         limits: Optional[RunLimits] = None,
         checkpoint: Optional[Callable[[RunState], Any]] = None,
+        context: Optional[ContextPolicy] = None,
     ):
         if embedding_llm_config is not None and not knowledge_folder_path:
             raise ValueError(
@@ -148,6 +150,7 @@ class AgentBase:
         self.approval_handler = approval_handler
         self.limits = limits
         self.checkpoint = checkpoint
+        self.context = context
         self.output_retries = output_retries
         self._output = OutputSpec(output_type) if output_type is not None else None
         self._client = llm_config.build_client()
@@ -410,6 +413,7 @@ class AgentBase:
             approval_handler=self.approval_handler,
             limits=self.limits,
             checkpoint=self.checkpoint,
+            context=self.context,
             nested=current_scope.get() is not None,
         )
         return ToolLoop(config, state).run()
@@ -431,6 +435,8 @@ class AgentBase:
     def _finish(self, state: RunState, result: RunResult) -> None:
         """Add a completed chat turn to the conversation history."""
         if state.kind == "chat" and result.stop_reason != "paused":
+            if state.history_compacted:
+                self._conversation_messages = state.messages[1:state.user_index]
             self._remember(state.messages[state.user_index], result.text)
 
     def _reopen(

@@ -6,7 +6,18 @@ from typing import Any, Callable, Optional
 from ._drivers import Emit, Invoke, LLMRequest, Loop
 from ._scope import ToolScope
 from .approval import PAUSE, ApprovalHandler, needs_approval
+from .context import (
+    SUMMARY_PROMPT,
+    ContextPolicy,
+    find_regions,
+    history_summary,
+    shorten_tool_results,
+    transcript,
+    work_summary,
+    worth_summarising,
+)
 from .limits import RunLimits, estimate_tokens
+from .llm_connection_config import LLMConnectionConfig
 from .output import OutputSpec, OutputValidationError
 from .results import AgentHooks, StreamEvent, ToolCall, ToolCallRecord
 from .state import PendingCall, RunState
@@ -43,6 +54,7 @@ class LoopConfig:
     approval_handler: Optional[ApprovalHandler] = None
     limits: Optional[RunLimits] = None
     checkpoint: Optional[Callable[[RunState], Any]] = None
+    context: Optional[ContextPolicy] = None
     # Running inside a tool of another agent.
     nested: bool = False
 
@@ -102,6 +114,8 @@ class ToolLoop:
                 result.state = state.copy()
                 return result
             self._apply_limits()
+            if config.context is not None:
+                yield from self._compact(config.context)
 
             offer_tools = bool(schemas) and state.forced is None and state.iterations < config.max_iterations
             if schemas and state.forced is None and not offer_tools and config.debug:
@@ -119,6 +133,8 @@ class ToolLoop:
             request = LLMRequest(kwargs, self._live_text())
             response = yield from self._request(request)
             state.iterations += 1
+            state.prompt_tokens = self._reported_prompt_tokens(response)
+            state.prompt_messages = len(state.messages)
             choice = response.choices[0]
             msg = choice.message
 
@@ -183,15 +199,25 @@ class ToolLoop:
     # ------------------------------------------------------------------
 
     def _request(self, request: LLMRequest):
-        """Perform one model request and account for it."""
+        """Perform one model request and account for it.
+
+        The failure of an internal request is returned instead of raised. Hooks
+        stay outside of that, as their exceptions always abort the run.
+        """
         messages, usage = request.kwargs["messages"], self.result.usage
         self.hooks.on_llm_start(messages)
-        response = yield request
+        try:
+            response = yield request
+        except Exception as e:
+            if request.internal:
+                return e
+            raise
         self.hooks.on_llm_end(response)
         self.result.llm_calls += 1
         before = usage.total_tokens
         usage.add(getattr(response, "usage", None))
-        if self.config.limits is not None and usage.total_tokens == before:
+        opted_in = self.config.limits is not None or self.config.context is not None
+        if opted_in and usage.total_tokens == before:
             prompt = estimate_tokens(messages)
             completion = estimate_tokens([response.choices[0].message])
             usage.prompt_tokens += prompt
@@ -199,6 +225,78 @@ class ToolLoop:
             usage.total_tokens += prompt + completion
             usage.estimated = True
         return response
+
+    @staticmethod
+    def _reported_prompt_tokens(response: Any) -> Optional[int]:
+        count = getattr(getattr(response, "usage", None), "prompt_tokens", None)
+        return count if isinstance(count, int) and count > 0 else None
+
+    # ------------------------------------------------------------------
+    # Context
+    # ------------------------------------------------------------------
+
+    def _next_prompt_tokens(self) -> int:
+        state = self.state
+        if state.prompt_tokens is None:
+            return estimate_tokens(state.messages)
+        return state.prompt_tokens + estimate_tokens(state.messages[state.prompt_messages:])
+
+    def _compact(self, policy: ContextPolicy):
+        """Shrink the messages if the next request would exceed the policy."""
+        state, messages = self.state, self.state.messages
+        size = self._next_prompt_tokens()
+        if size <= policy.max_tokens:
+            return
+        regions = find_regions(messages, state.user_index, policy.keep_recent)
+        before = estimate_tokens(messages)
+        shorten_tool_results(messages, regions, policy.max_tool_result_chars)
+        # The provider's count is more accurate, so only correct it by the change.
+        size -= before - estimate_tokens(messages)
+
+        if size > policy.max_tokens and not state.summary_failed:
+            # Later messages first, so that the earlier positions stay valid.
+            work = messages[regions.work]
+            if worth_summarising(work, policy.max_tokens):
+                if summary := (yield from self._summarise(work, policy)):
+                    messages[regions.work] = work_summary(summary)
+            history = messages[regions.history]
+            if worth_summarising(history, policy.max_tokens) and not state.summary_failed:
+                if summary := (yield from self._summarise(history, policy)):
+                    messages[regions.history] = history_summary(summary)
+                    state.user_index += 2 - len(history)
+                    state.history_compacted = True
+
+        if estimate_tokens(messages) != before:
+            state.prompt_tokens = None
+            if self.config.debug:
+                print(f"[debug] compacted context from about {before} to {estimate_tokens(messages)} tokens")
+            yield from self._checkpoint()
+
+    def _summarise(self, messages: list, policy: ContextPolicy):
+        """Return a summary, or None if that fails: a long context beats no answer."""
+        text = transcript(messages)
+        if policy.summarizer is None or isinstance(policy.summarizer, LLMConnectionConfig):
+            model = policy.summarizer.model if policy.summarizer else self.config.model
+            outcome = yield from self._request(LLMRequest({
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": SUMMARY_PROMPT},
+                    {"role": "user", "content": f"<record>\n{text}\n</record>"},
+                ],
+            }, internal=True, connection=policy.summarizer))
+            if not isinstance(outcome, Exception):
+                outcome = outcome.choices[0].message.content
+        else:
+            try:
+                outcome = yield Invoke(policy.summarizer, (text,))
+            except Exception as e:
+                outcome = e
+        if isinstance(outcome, str) and outcome.strip():
+            return outcome.strip()
+        self.state.summary_failed = True  # do not pay for it again and again
+        if self.config.debug:
+            print(f"[debug] could not summarise old messages: {outcome!r}")
+        return None
 
     def _live_text(self) -> str:
         """Which text a streaming driver may show before the response is judged."""

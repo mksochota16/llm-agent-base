@@ -1,6 +1,7 @@
 from .agent_base import AgentBase
 from .agent_pipeline_base import AgentPipelineBase
 from .approval import PAUSE, requires_approval
+from .context import ContextPolicy
 from .knowledge_base import DocumentChunk, KnowledgeBase
 from .limits import RunLimits
 from .llm_connection_config import LLMConnectionConfig
@@ -13,6 +14,7 @@ __all__ = [
     "AgentBase",
     "AgentHooks",
     "AgentPipelineBase",
+    "ContextPolicy",
     "DocumentChunk",
     "KnowledgeBase",
     "LLMConnectionConfig",

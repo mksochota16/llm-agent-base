@@ -58,6 +58,12 @@ class RunState:
     # Set once tool calling is over for good and the next text is the answer.
     forced: Optional[str] = None
     elapsed: float = 0.0  # seconds spent working, over all sessions
+    # Size of the last request as reported by the provider, and how many
+    # messages it covered. Unknown before the first one and after compaction.
+    prompt_tokens: Optional[int] = None
+    prompt_messages: int = 0
+    history_compacted: bool = False
+    summary_failed: bool = False
 
     @property
     def awaiting_approval(self) -> list[PendingCall]:
