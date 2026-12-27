@@ -1,5 +1,6 @@
 import base64
 import mimetypes
+import re
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Union
 
@@ -156,6 +157,33 @@ class AgentBase:
         """
         self._tools[fn.__name__] = (fn, build_tool_schema(fn))
         return fn
+
+    def as_tool(self, name: str, description: str) -> Callable[[str], str]:
+        """Wrap this agent as a tool function that another agent can call.
+
+        Pass the result to ``register_tool`` or ``extra_tools``. Every call is an
+        independent :meth:`run`: the agent sees only the task text it is given,
+        and no conversation history. ``description`` tells the calling model when
+        to delegate.
+        """
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
+            raise ValueError(
+                f"invalid tool name '{name}': use 1-64 letters, digits, underscores or hyphens"
+            )
+        if not description.strip():
+            raise ValueError("description must not be empty: the calling model relies on it")
+
+        def delegate(task: str) -> str:
+            return self.run(task)
+
+        delegate.__name__ = delegate.__qualname__ = name
+        delegate.__doc__ = (
+            f"{description.strip()}\n\n"
+            "Args:\n"
+            "    task: Complete, self-contained instructions. "
+            "The agent sees nothing else of this conversation."
+        )
+        return delegate
 
     def _merge_tools(self, extra_tools: Optional[ToolDict]) -> ToolDict:
         """Combine registered and per-call tools without mutating the instance."""

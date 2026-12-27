@@ -21,6 +21,7 @@ pip install llm-agent-base
 - **RAG** — ingest a folder of documents (`.txt`, `.md`, `.json`, `.pdf`) into a FAISS vector index and inject relevant chunks into every prompt
 - **Incremental re-indexing** — edit a document and only that file is re-embedded; unchanged chunks keep their vectors
 - **Knowledge search tool** — when a knowledge base is configured, the agent automatically gains a `search_knowledge` tool (semantic/vector) and a `read_knowledge_files` tool (keyword search returning full file contents); both are optional and independently toggleable
+- **Agents as tools** — let one agent delegate tasks to another
 - **Pipelines** — chain multiple agents so each agent's output becomes the next agent's input
 - **Temperature control** — set per-agent temperature for precise or creative responses
 - **Response format** — enforce JSON output or structured schemas via the OpenAI response format API
@@ -446,6 +447,25 @@ agent = AgentBase(..., hooks=Tracer())
 
 `on_llm_start(messages)` and `on_llm_end(response)` fire around each model request. An exception raised in a hook aborts the call, so a hook can also enforce a limit.
 
+### Agents as tools
+
+`as_tool()` lets one agent delegate to another. The lead agent decides when to call the specialist and what to ask:
+
+```python
+researcher = AgentBase(
+    system_prompt="You research questions using the knowledge base.",
+    llm_config=config,
+    knowledge_folder_path="docs/",
+)
+
+lead = AgentBase(system_prompt="Answer the user. Delegate research.", llm_config=config)
+lead.register_tool(researcher.as_tool("research", "Look up facts in the product documentation."))
+
+print(lead.run("Which regions support single sign-on?"))
+```
+
+Each delegation is a fresh `run()`: the specialist sees only the task text, not the lead agent's conversation. The specialist's token usage is not included in the lead's `RunResult`; attach `hooks` to the specialist to track it. Avoid cycles, where two agents have each other as tools, because nothing limits how deep they nest.
+
 ### Agent pipelines
 
 Chain agents so the output of one becomes the input of the next:
@@ -539,6 +559,7 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `run_detailed(...)`, `chat_detailed(...)`, `ask_detailed(...)` | Same as `run()`, `chat()` and `ask()` but return a `RunResult` |
 | `reset_conversation()` | Clear the stored conversation history |
 | `register_tool(fn)` | Register a function as a tool; usable as a decorator |
+| `as_tool(name, description)` | Wrap the agent as a tool function for another agent |
 | `ingest_knowledge(save)` | Parse, embed, and index documents in `knowledge_folder_path` |
 | `load_knowledge()` | Restore a previously saved index from `knowledge_index_dir` |
 | `load_or_ingest_knowledge()` | Load saved index if one exists (re-syncing changed files), otherwise ingest and save |
