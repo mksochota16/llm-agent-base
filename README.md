@@ -17,6 +17,7 @@ pip install llm-agent-base
 - **Conversational chat** — `chat()` maintains conversation history across calls; `reset_conversation()` starts fresh
 - **File attachments** — pass images, PDFs, and text files directly to `ask()`, `run()`, or `chat()` via the `files` parameter
 - **Tool calling** — register plain Python functions as LLM-callable tools; schemas are built automatically from type hints and docstrings, including per-parameter descriptions and enum values
+- **Tool approval** — require a person or policy to confirm sensitive tool calls
 - **Robust inline tool calls** — handles models that emit tool calls as JSON text (e.g. GLM), including batched and variant-encoded arguments, while gating on the tool registry so genuine JSON output is never mistaken for a malformed call
 - **RAG** — ingest a folder of documents (`.txt`, `.md`, `.json`, `.pdf`) into a FAISS vector index and inject relevant chunks into every prompt
 - **Incremental re-indexing** — edit a document and only that file is re-embedded; unchanged chunks keep their vectors
@@ -174,6 +175,29 @@ agent.run(
 ```
 
 Extra tools are offered for that call only and never stored on the agent, so concurrent `run()` calls on one agent can each carry their own. With `chat()`, pass them again on every turn that needs them. A name that is already registered raises `ValueError`. `ask()` does no tool calling and has no such parameter.
+
+#### Tool approval
+
+Mark tools that should not run unchecked with `@requires_approval`, and give the agent an `approval_handler` that decides on each call:
+
+```python
+from llm_agent_base import requires_approval
+
+def confirm(call):
+    if call.arguments.get("path", "").startswith("/protected"):
+        return "that folder is read-only"  # denied, and the model is told why
+    return input(f"Allow {call.name}({call.arguments})? [y/N] ") == "y"
+
+agent = AgentBase(..., approval_handler=confirm)
+
+@agent.register_tool
+@requires_approval
+def delete_file(path: str) -> str:
+    """Delete a file."""
+    ...
+```
+
+Only a return value of exactly `True` approves. A string denies the call with that reason, and anything else denies it. The model is told about a denial and continues without the tool. If a marked tool is available and no handler is set, `run()` and `chat()` raise `ValueError` instead of running it. An exception in the handler aborts the call. The marker also works on `extra_tools`.
 
 ### Conversational chat
 
@@ -550,6 +574,7 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `hooks` | `AgentHooks \| None` | `None` | Callbacks fired around model requests and tool calls |
 | `output_type` | `Any` | `None` | Pydantic model or type the final answer must match; the object is in `RunResult.parsed` |
 | `output_retries` | `int` | `2` | How many times an invalid answer is sent back for correction |
+| `approval_handler` | `Callable \| None` | `None` | Decides on calls to tools marked with `requires_approval`; only `True` approves |
 
 | Method | Description |
 |---|---|
@@ -585,5 +610,6 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `RunResult`, `Usage`, `ToolCall`, `ToolCallRecord` | Types describing the outcome of a call |
 | `OutputValidationError` | Raised when an answer still does not match `output_type` after all retries |
 | `AgentHooks` | Base class for callbacks |
+| `requires_approval` | Decorator marking a tool that needs approval before each call |
 | `build_tool_schema` | Builds an OpenAI-compatible tool schema from a function's hints and docstring |
 | `execute_tool_loop` | Runs the agentic tool-calling loop against any OpenAI-compatible client; handles both structural `tool_calls` and inline JSON text tool calls |

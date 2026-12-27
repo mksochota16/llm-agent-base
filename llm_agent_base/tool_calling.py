@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Callable, Literal, Union, get_args, get_origin, get_type_hints
 
 from ._drivers import Invoke, LLMRequest, Loop, drive_sync
+from .approval import ApprovalHandler, check_approval_handler, needs_approval
 from .output import OutputSpec, OutputValidationError
 from .results import AgentHooks, RunResult, ToolCall, ToolCallRecord
 
@@ -317,12 +318,36 @@ _NO_RESULTS = (
 )
 
 
-def _run_tool(call: ToolCall, fn: Callable | None, bad_arguments: Exception | None, hooks: AgentHooks):
+def _request_approval(call: ToolCall, handler: ApprovalHandler | None):
+    """Return ``None`` when the call is approved, else the denial message."""
+    # Not guarded: an exception in the handler must abort the run, not be
+    # mistaken for a tool failure.
+    verdict = False if handler is None else (yield Invoke(handler, (call,)))
+    if verdict is True:
+        return None
+    reason = f" Reason: {verdict}" if isinstance(verdict, str) and verdict.strip() else ""
+    return (
+        f"Error: the call to tool '{call.name}' was denied and did not run.{reason} "
+        "Do not repeat the call. Proceed without it."
+    )
+
+
+def _run_tool(
+    call: ToolCall,
+    fn: Callable | None,
+    bad_arguments: Exception | None,
+    hooks: AgentHooks,
+    approval_handler: ApprovalHandler | None,
+):
     """Run one tool call; return its :class:`ToolCallRecord` and any exception."""
     hooks.on_tool_start(call)
-    status, duration, error = "ok", 0.0, None
+    status, duration, error, denial = "ok", 0.0, None, None
+    if fn is not None and bad_arguments is None and needs_approval(fn):
+        denial = yield from _request_approval(call, approval_handler)
     if fn is None:
         status, result = "error", f"Error: unknown tool '{call.name}'"
+    elif denial is not None:
+        status, result = "denied", denial
     else:
         started = time.perf_counter()
         try:
@@ -372,6 +397,7 @@ def tool_loop(
     single_call: bool = False,
     output: OutputSpec | None = None,
     output_retries: int = 0,
+    approval_handler: ApprovalHandler | None = None,
 ) -> Loop:
     """The agentic loop, as a generator of effects for a driver to perform.
 
@@ -429,12 +455,14 @@ def tool_loop(
                 else:
                     fn, _ = tools.get(name, (None, None))
                     args, bad_arguments = _parse_structural_arguments(tc.function.arguments)
-                    record, _ = yield from _run_tool(ToolCall(name, args), fn, bad_arguments, hooks)
+                    record, _ = yield from _run_tool(
+                        ToolCall(name, args), fn, bad_arguments, hooks, approval_handler
+                    )
                     outcome.tool_calls.append(record)
                     result = record.result
                     if debug and fn is None:
                         print(f"[debug] LLM called unknown tool '{name}'")
-                    elif debug and record.status == "ok":
+                    elif debug and record.status != "error":
                         print(f"[debug] tool '{name}' args={args} result={result}")
                 messages.append({
                     "role": "tool",
@@ -517,7 +545,9 @@ def tool_loop(
         # index because providers can reject duplicate tool_call_ids.
         for index, (tool_name, args) in enumerate(found):
             fn, _ = tools[tool_name]
-            record, error = yield from _run_tool(ToolCall(tool_name, args), fn, None, hooks)
+            record, error = yield from _run_tool(
+                ToolCall(tool_name, args), fn, None, hooks, approval_handler
+            )
             outcome.tool_calls.append(record)
             if debug:
                 if error is None:
@@ -552,7 +582,11 @@ def execute_tool_loop(
     the budget is spent the tools are withheld from the request, forcing the
     model to answer in text, so the loop always terminates and always returns a
     string.
+
+    There is no way to approve calls here, so a tool marked with
+    ``requires_approval`` raises ``ValueError``.
     """
+    check_approval_handler(tools, None)
     return drive_sync(client, tool_loop(
         model,
         messages,

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Union
 
 from ._drivers import Loop, drive_sync
+from .approval import ApprovalHandler, check_approval_handler
 from .knowledge_base import DocumentChunk, KnowledgeBase
 from .llm_connection_config import LLMConnectionConfig
 from .output import OutputSpec
@@ -97,6 +98,7 @@ class AgentBase:
         hooks: Optional[AgentHooks] = None,
         output_type: Any = None,
         output_retries: int = 2,
+        approval_handler: Optional[ApprovalHandler] = None,
     ):
         if embedding_llm_config is not None and not knowledge_folder_path:
             raise ValueError(
@@ -128,6 +130,7 @@ class AgentBase:
         # Per-file cap on attached text/PDF content; None means no limit.
         self.attachment_budget_chars = attachment_budget_chars
         self.hooks = hooks
+        self.approval_handler = approval_handler
         self.output_retries = output_retries
         self._output = OutputSpec(output_type) if output_type is not None else None
         self._client = llm_config.build_client()
@@ -195,6 +198,7 @@ class AgentBase:
                     f"registered on this agent; pick a unique tool name"
                 )
             tools[name] = entry
+        check_approval_handler(tools, self.approval_handler)
         return tools
 
     def _register_knowledge_tool(self, search_tool: bool = True, file_tool: bool = True) -> None:
@@ -376,6 +380,7 @@ class AgentBase:
             single_call=single_call,
             output=self._output,
             output_retries=self.output_retries,
+            approval_handler=self.approval_handler,
         )
 
     def _remember(self, user_message: dict, response: str) -> None:
