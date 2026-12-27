@@ -7,12 +7,15 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Union
 
 from ._drivers import Loop, drive_async, drive_sync, stream_async, stream_sync
+from ._loop import LoopConfig, ToolLoop
 from .approval import ApprovalHandler, check_approval_handler
 from .knowledge_base import DocumentChunk, KnowledgeBase
+from .limits import RunLimits
 from .llm_connection_config import LLMConnectionConfig
 from .output import OutputSpec
 from .results import AgentHooks, RunResult, StreamEvent
-from .tool_calling import _MAX_ITERATIONS, build_tool_schema, tool_loop
+from .state import RunState
+from .tool_calling import _MAX_ITERATIONS, build_tool_schema
 
 # Tool name -> (callable, JSON schema)
 ToolDict = dict[str, tuple[Callable, dict]]
@@ -101,6 +104,7 @@ class AgentBase:
         output_type: Any = None,
         output_retries: int = 2,
         approval_handler: Optional[ApprovalHandler] = None,
+        limits: Optional[RunLimits] = None,
     ):
         if embedding_llm_config is not None and not knowledge_folder_path:
             raise ValueError(
@@ -133,6 +137,7 @@ class AgentBase:
         self.attachment_budget_chars = attachment_budget_chars
         self.hooks = hooks
         self.approval_handler = approval_handler
+        self.limits = limits
         self.output_retries = output_retries
         self._output = OutputSpec(output_type) if output_type is not None else None
         self._client = llm_config.build_client()
@@ -370,21 +375,34 @@ class AgentBase:
             {"role": "user", "content": content},
         ]
 
-    def _loop(self, messages: list, tools: dict, single_call: bool = False) -> Loop:
-        return tool_loop(
+    def _loop(self, messages: list, tools: ToolDict) -> Loop:
+        config = LoopConfig(
             self.llm_config.model,
-            messages,
             tools,
             debug=self.debug,
             temperature=self.temperature,
             response_format=self.response_format,
             max_iterations=self.max_iterations,
             hooks=self.hooks,
-            single_call=single_call,
             output=self._output,
-            output_retries=self.output_retries,
             approval_handler=self.approval_handler,
+            limits=self.limits,
         )
+        return ToolLoop(config, RunState(messages, output_retries=self.output_retries)).run()
+
+    def _single_call(self, messages: list) -> Loop:
+        """Like :meth:`_loop`, for ``ask()``: one answer, and no run features."""
+        config = LoopConfig(
+            self.llm_config.model,
+            {},
+            debug=self.debug,
+            temperature=self.temperature,
+            response_format=self.response_format,
+            hooks=self.hooks,
+            single_call=True,
+            output=self._output,
+        )
+        return ToolLoop(config, RunState(messages, output_retries=self.output_retries)).run()
 
     def _async_client(self):
         # Pooled connections belong to the event loop that opened them, so a
@@ -458,7 +476,7 @@ class AgentBase:
     def ask_detailed(self, prompt: str, files: Optional[list[str]] = None) -> RunResult:
         """Like :meth:`ask`, returning a :class:`RunResult`."""
         messages = self._build_messages(prompt, files, [])
-        return drive_sync(self._client, self._loop(messages, {}, single_call=True))
+        return drive_sync(self._client, self._single_call(messages))
 
     def run(
         self,
@@ -576,7 +594,7 @@ class AgentBase:
     async def aask_detailed(self, prompt: str, files: Optional[list[str]] = None) -> RunResult:
         """Async version of :meth:`ask_detailed`."""
         messages = await self._build_messages_async(prompt, files, [])
-        return await drive_async(self._async_client(), self._loop(messages, {}, single_call=True))
+        return await drive_async(self._async_client(), self._single_call(messages))
 
     async def arun_stream(
         self,

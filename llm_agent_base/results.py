@@ -13,6 +13,9 @@ class Usage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    # True when some counts were estimated because the provider reported none.
+    # Only happens on agents with ``limits`` or a ``context`` policy.
+    estimated: bool = False
 
     def add(self, reported) -> None:
         """Add the ``usage`` object of one response; ``None`` is ignored."""
@@ -50,11 +53,15 @@ class RunResult:
     - ``"completed"``: the model gave its final answer
     - ``"length"``: the answer was cut off by the provider's token limit
     - ``"max_iterations"``: the answer was forced once ``max_iterations`` was used up
-    - ``"tool_call_limit"``: the answer was forced after too many inline tool calls
+    - ``"tool_call_limit"``: the answer was forced after too many inline tool
+      calls, or by ``RunLimits.max_tool_calls``
+    - ``"token_limit"``, ``"time_limit"``: the answer was forced by ``RunLimits``
     """
 
     text: str
-    stop_reason: Literal["completed", "length", "max_iterations", "tool_call_limit"] = "completed"
+    stop_reason: Literal[
+        "completed", "length", "max_iterations", "tool_call_limit", "token_limit", "time_limit"
+    ] = "completed"
     usage: Usage = field(default_factory=Usage)
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
     llm_calls: int = 0
