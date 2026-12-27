@@ -15,6 +15,7 @@ from .knowledge_base import DocumentChunk, KnowledgeBase
 from .limits import RunLimits
 from .llm_connection_config import LLMConnectionConfig
 from .output import OutputSpec
+from .planning import PLAN_TOOL, PLANNING_INSTRUCTIONS, plan_tool
 from .results import AgentHooks, RunResult, StreamEvent
 from .state import RunPaused, RunState, digest
 from .tool_calling import _MAX_ITERATIONS, build_tool_schema
@@ -118,6 +119,7 @@ class AgentBase:
         context: Optional[ContextPolicy] = None,
         max_parallel_tools: int = 1,
         max_agent_depth: Optional[int] = None,
+        planning: bool = False,
     ):
         if embedding_llm_config is not None and not knowledge_folder_path:
             raise ValueError(
@@ -159,6 +161,7 @@ class AgentBase:
         self.context = context
         self.max_parallel_tools = max_parallel_tools
         self.max_agent_depth = max_agent_depth
+        self.planning = planning
         self.output_retries = output_retries
         self._output = OutputSpec(output_type) if output_type is not None else None
         self._client = llm_config.build_client()
@@ -234,6 +237,8 @@ class AgentBase:
                     f"registered on this agent; pick a unique tool name"
                 )
             tools[name] = entry
+        if self.planning and PLAN_TOOL in tools:
+            raise ValueError(f"with planning, the tool name '{PLAN_TOOL}' is reserved")
         check_approval_handler(tools, self.approval_handler)
         return tools
 
@@ -407,6 +412,8 @@ class AgentBase:
         """Read everything the run needs and set up its initial state."""
         history = self._conversation_messages if kind == "chat" else []
         messages = self._build_messages(prompt, files, history)
+        if self.planning and kind != "ask":
+            messages[0]["content"] += f"\n\n{PLANNING_INSTRUCTIONS}"
         state = RunState(
             messages, kind=kind, user_index=len(messages) - 1, output_retries=self.output_retries
         )
@@ -416,6 +423,11 @@ class AgentBase:
 
     def _loop(self, state: RunState, tools: ToolDict) -> Loop:
         state.tool_names = list(tools)
+        if self.planning:
+            def save(plan):
+                state.result.plan = plan
+            # Bound to this run, so that concurrent runs keep separate plans.
+            tools = {**tools, PLAN_TOOL: plan_tool(save)}
         config = LoopConfig(
             self.llm_config.model,
             tools,
@@ -429,6 +441,7 @@ class AgentBase:
             limits=self.limits,
             checkpoint=self.checkpoint,
             context=self.context,
+            planning=self.planning,
             max_parallel_tools=self.max_parallel_tools,
             nested=current_scope.get() is not None,
             depth_left=enter_run(state.result, self.max_agent_depth),
@@ -583,7 +596,7 @@ class AgentBase:
 
     def ask_detailed(self, prompt: str, files: Optional[list[str]] = None) -> RunResult:
         """Like :meth:`ask`, returning a :class:`RunResult`."""
-        state = self._new_state(prompt, files)
+        state = self._new_state(prompt, files, "ask")
         return drive_sync(self._client, self._single_call(state))
 
     def run(
@@ -731,7 +744,7 @@ class AgentBase:
 
     async def aask_detailed(self, prompt: str, files: Optional[list[str]] = None) -> RunResult:
         """Async version of :meth:`ask_detailed`."""
-        state = await self._new_state_async(prompt, files)
+        state = await self._new_state_async(prompt, files, "ask")
         return await drive_async(self._async_client(), self._single_call(state))
 
     async def arun_stream(

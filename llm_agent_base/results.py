@@ -2,6 +2,8 @@
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Optional
 
+from .planning import PlanStep
+
 
 @dataclass
 class Usage:
@@ -70,6 +72,8 @@ class RunResult:
     llm_calls: int = 0
     parsed: Any = None
     state: Any = None  # a RunState when paused
+    # The task list, on agents with ``planning``; None if the model made none.
+    plan: Optional[list[PlanStep]] = None
 
     @property
     def total_usage(self) -> Usage:
@@ -95,14 +99,16 @@ class StreamEvent:
     - ``"text"``: ``text`` holds the next piece of the model's text
     - ``"tool_start"``: ``call`` is about to run
     - ``"tool_end"``: ``record`` describes the finished call
+    - ``"plan"``: ``plan`` is the new task list, on agents with ``planning``
     - ``"result"``: ``result`` is the :class:`RunResult`; always the last event
     """
 
-    type: Literal["text", "tool_start", "tool_end", "result"]
+    type: Literal["text", "tool_start", "tool_end", "plan", "result"]
     text: str = ""
     call: Optional[ToolCall] = None
     record: Optional[ToolCallRecord] = None
     result: Optional[RunResult] = None
+    plan: Optional[list[PlanStep]] = None
 
 
 class AgentHooks:

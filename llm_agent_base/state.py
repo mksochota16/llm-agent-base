@@ -4,6 +4,7 @@ import json
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Literal, Optional
 
+from .planning import PlanStep
 from .results import RunResult, ToolCallRecord, Usage
 
 _FORMAT_VERSION = 1
@@ -45,7 +46,7 @@ class RunState:
     messages: list
     result: RunResult = field(default_factory=lambda: RunResult(text=""))
     pending: list[PendingCall] = field(default_factory=list)
-    kind: Literal["run", "chat"] = "run"
+    kind: Literal["run", "chat", "ask"] = "run"
     # Position of the current request; for chats, the history precedes it.
     user_index: int = 0
     # Identifies the chat history that this run started from.
@@ -64,6 +65,7 @@ class RunState:
     prompt_messages: int = 0
     history_compacted: bool = False
     summary_failed: bool = False
+    plan_reminded: bool = False
 
     @property
     def awaiting_approval(self) -> list[PendingCall]:
@@ -156,6 +158,7 @@ def _result_to_dict(result: RunResult) -> dict:
         "usage": asdict(result.usage),
         "tool_calls": [_record_to_dict(r) for r in result.tool_calls],
         "llm_calls": result.llm_calls,
+        "plan": None if result.plan is None else [asdict(step) for step in result.plan],
     }
 
 
@@ -164,4 +167,5 @@ def _result_from_dict(data: dict) -> RunResult:
         **data,
         "usage": Usage(**data["usage"]),
         "tool_calls": [_record_from_dict(r) for r in data["tool_calls"]],
+        "plan": None if data["plan"] is None else [PlanStep(**step) for step in data["plan"]],
     })

@@ -19,6 +19,7 @@ from .context import (
 from .limits import RunLimits, estimate_tokens
 from .llm_connection_config import LLMConnectionConfig
 from .output import OutputSpec, OutputValidationError
+from .planning import PLAN_TOOL, format_plan, unfinished
 from .results import AgentHooks, StreamEvent, ToolCall, ToolCallRecord
 from .state import PendingCall, RunState
 from .tool_calling import (
@@ -55,6 +56,7 @@ class LoopConfig:
     limits: Optional[RunLimits] = None
     checkpoint: Optional[Callable[[RunState], Any]] = None
     context: Optional[ContextPolicy] = None
+    planning: bool = False
     max_parallel_tools: int = 1
     # Running inside a tool of another agent.
     nested: bool = False
@@ -173,7 +175,7 @@ class ToolLoop:
                 continue
 
             result.text = content or ""
-            if not self._check_answer(result.text):
+            if not self._check_answer(result.text, offer_tools):
                 yield from self._checkpoint()
                 continue
             if held := result.text[request.streamed_chars:]:
@@ -261,7 +263,9 @@ class ToolLoop:
             work = messages[regions.work]
             if worth_summarising(work, policy.max_tokens):
                 if summary := (yield from self._summarise(work, policy)):
-                    messages[regions.work] = work_summary(summary)
+                    plan = self.result.plan
+                    note = f"Your current plan:\n{format_plan(plan)}" if plan else None
+                    messages[regions.work] = work_summary(summary, note)
             history = messages[regions.history]
             if worth_summarising(history, policy.max_tokens) and not state.summary_failed:
                 if summary := (yield from self._summarise(history, policy)):
@@ -305,6 +309,8 @@ class ToolLoop:
         """Which text a streaming driver may show before the response is judged."""
         if self.config.output is not None:
             return "none"  # only show an answer that validated
+        if self._plan_unfinished():
+            return "none"  # the answer will be sent back once
         if self.config.tools and self.state.forced is None:
             return "until_json"  # it may turn out to be an inline tool call
         return "all"
@@ -551,6 +557,8 @@ class ToolLoop:
         call.status = "done"
         self.hooks.on_tool_end(call.record)
         yield Emit(StreamEvent("tool_end", record=call.record))
+        if self.config.planning and call.name == PLAN_TOOL and status == "ok":
+            yield Emit(StreamEvent("plan", plan=self.result.plan))
         self._flush()
         yield from self._checkpoint()
 
@@ -582,9 +590,24 @@ class ToolLoop:
     # Final answer
     # ------------------------------------------------------------------
 
-    def _check_answer(self, text: str) -> bool:
+    def _plan_unfinished(self) -> bool:
+        return (
+            self.config.planning and self.state.forced is None
+            and not self.state.plan_reminded and bool(unfinished(self.result.plan))
+        )
+
+    def _check_answer(self, text: str, offer_tools: bool) -> bool:
         """Whether ``text`` stands. If not, the model has been told why."""
         config, state = self.config, self.state
+        if offer_tools and self._plan_unfinished():
+            state.plan_reminded = True
+            self._send_back(text, (
+                "These steps of your plan are not done:\n"
+                f"{format_plan(unfinished(self.result.plan))}\n"
+                f"Finish them, or call {PLAN_TOOL} to drop what is no longer needed. "
+                "Then give your complete final answer."
+            ))
+            return False
         if config.output is not None:
             try:
                 self.result.parsed = config.output.parse(text)

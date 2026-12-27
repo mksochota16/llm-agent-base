@@ -1,7 +1,8 @@
 """Markers for tools: which need approval, and which must run alone."""
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from .results import ToolCall
+if TYPE_CHECKING:
+    from .results import ToolCall
 
 class _Pause:
     def __repr__(self) -> str:
@@ -14,7 +15,7 @@ PAUSE = _Pause()
 # Receives the requested call. Returning exactly True approves it, PAUSE stops
 # the run until agent.resume() supplies a decision, a string denies the call
 # with that reason, and anything else denies it.
-ApprovalHandler = Callable[[ToolCall], Any]
+ApprovalHandler = Callable[["ToolCall"], Any]
 
 _MARKER = "__requires_approval__"
 _ALONE_MARKER = "__run_alone__"
