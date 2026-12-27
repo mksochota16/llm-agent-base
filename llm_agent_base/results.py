@@ -1,5 +1,5 @@
 """Public types describing what happened during an agent call."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Optional
 
 
@@ -42,6 +42,8 @@ class ToolCallRecord:
     result: str
     status: Literal["ok", "error", "denied"]
     duration: float  # seconds spent in the tool itself
+    # Runs of other agents that this call started, such as a specialist's.
+    children: "list[RunResult]" = field(default_factory=list, repr=False, compare=False)
 
 
 @dataclass
@@ -68,6 +70,19 @@ class RunResult:
     llm_calls: int = 0
     parsed: Any = None
     state: Any = None  # a RunState when paused
+
+    @property
+    def total_usage(self) -> Usage:
+        """``usage`` plus that of all agents that ran on behalf of this one."""
+        total = replace(self.usage)
+        for child in self._helpers():
+            usage = child.total_usage
+            total.add(usage)
+            total.estimated = total.estimated or usage.estimated
+        return total
+
+    def _helpers(self) -> "list[RunResult]":
+        return [child for record in self.tool_calls for child in record.children]
 
     def __str__(self) -> str:
         return self.text

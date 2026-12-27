@@ -1,6 +1,7 @@
+from ._scope import AgentDepthError
 from .agent_base import AgentBase
 from .agent_pipeline_base import AgentPipelineBase
-from .approval import PAUSE, requires_approval
+from .approval import PAUSE, requires_approval, run_alone
 from .context import ContextPolicy
 from .knowledge_base import DocumentChunk, KnowledgeBase
 from .limits import RunLimits
@@ -12,6 +13,7 @@ from .tool_calling import build_tool_schema, execute_tool_loop
 
 __all__ = [
     "AgentBase",
+    "AgentDepthError",
     "AgentHooks",
     "AgentPipelineBase",
     "ContextPolicy",
@@ -32,4 +34,5 @@ __all__ = [
     "build_tool_schema",
     "execute_tool_loop",
     "requires_approval",
+    "run_alone",
 ]

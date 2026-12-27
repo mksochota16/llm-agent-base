@@ -3,9 +3,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from ._drivers import Emit, Invoke, LLMRequest, Loop
+from ._drivers import Emit, Invoke, LLMRequest, Loop, Start, WaitAny
 from ._scope import ToolScope
-from .approval import PAUSE, ApprovalHandler, needs_approval
+from .approval import PAUSE, ApprovalHandler, needs_approval, runs_alone
 from .context import (
     SUMMARY_PROMPT,
     ContextPolicy,
@@ -55,8 +55,11 @@ class LoopConfig:
     limits: Optional[RunLimits] = None
     checkpoint: Optional[Callable[[RunState], Any]] = None
     context: Optional[ContextPolicy] = None
+    max_parallel_tools: int = 1
     # Running inside a tool of another agent.
     nested: bool = False
+    # How many levels of agents may run inside the tools; None means no limit.
+    depth_left: Optional[int] = None
 
 
 def _parse_structural_arguments(raw: Any) -> tuple[dict, Optional[str]]:
@@ -315,7 +318,7 @@ class ToolLoop:
         if limits is None:
             return None
         self._tick()
-        if limits.max_total_tokens and self.result.usage.total_tokens >= limits.max_total_tokens:
+        if limits.max_total_tokens and self.result.total_usage.total_tokens >= limits.max_total_tokens:
             return "token_limit"
         if limits.max_seconds and self.state.elapsed >= limits.max_seconds:
             return "time_limit"
@@ -418,13 +421,20 @@ class ToolLoop:
         """Work through the requested tool calls; return True if one has to wait."""
         self._flush()  # results saved in a state that is being resumed
         while self.state.pending:
-            call = self.state.pending[0]
-            yield from self._prepare_call(call)
-            if call.status == "paused":
+            if self.config.max_parallel_tools > 1:
+                batch = [call for call in self.state.pending if call.status != "done"]
+            else:
+                batch = self.state.pending[:1]
+            # Everything is settled before anything starts, so that people are
+            # asked one question at a time and a pause leaves no tool running.
+            for call in batch:
+                yield from self._prepare_call(call)
+            if any(call.status == "paused" for call in batch):
                 return True
-            yield from self._execute_call(call)
-            self._flush()
-            yield from self._checkpoint()
+            if self.config.max_parallel_tools > 1:
+                yield from self._execute_parallel(batch)
+            else:
+                yield from self._execute_call(batch[0])
         return False
 
     def _tool(self, name: str) -> Optional[Callable]:
@@ -468,17 +478,51 @@ class ToolLoop:
             return
         call.status = "started"
         yield from self._checkpoint()
+        scope = ToolScope(depth_left=self.config.depth_left)
         value = error = None
         started = time.perf_counter()
         try:
             if call.bad_arguments is not None:
                 raise TypeError(call.bad_arguments)
-            value = yield Invoke(self._tool(call.name), kwargs=call.arguments, scope=ToolScope())
+            value = yield Invoke(self._tool(call.name), kwargs=call.arguments, scope=scope)
         except Exception as e:
             error = e
-        yield from self._conclude_call(call, value, error, time.perf_counter() - started)
+        yield from self._conclude_call(call, value, error, time.perf_counter() - started, scope)
 
-    def _conclude_call(self, call: PendingCall, value: Any, error: Optional[Exception], duration: float):
+    def _execute_parallel(self, batch: list[PendingCall]):
+        """Run the calls at the same time, reporting each as soon as it is done."""
+        workers = self.config.max_parallel_tools
+        queue = list(enumerate(batch))
+        running: dict[int, tuple[PendingCall, ToolScope]] = {}
+        alone = False
+        while queue or running:
+            while queue and len(running) < workers and not alone:
+                key, call = queue[0]
+                settled = self._settled(call)
+                if settled is not None or call.bad_arguments is not None:
+                    queue.pop(0)
+                    yield from self._execute_call(call)
+                    continue
+                fn = self._tool(call.name)
+                if runs_alone(fn):
+                    if running:
+                        break
+                    alone = True
+                queue.pop(0)
+                call.status = "started"
+                yield from self._checkpoint()
+                scope = ToolScope(depth_left=self.config.depth_left)
+                running[key] = (call, scope)
+                yield Start(key, Invoke(fn, kwargs=call.arguments, scope=scope), workers)
+            if running:
+                key, value, error, duration = yield WaitAny()
+                call, scope = running.pop(key)
+                alone = False
+                yield from self._conclude_call(call, value, error, duration, scope)
+
+    def _conclude_call(
+        self, call: PendingCall, value: Any, error: Optional[Exception], duration: float, scope: ToolScope
+    ):
         """Turn what a tool returned or raised into the text the model gets."""
         if error is None:
             try:
@@ -491,20 +535,24 @@ class ToolLoop:
                 f"Error: tool '{call.name}' failed: {error}. "
                 "Proceed without this tool's result using the "
                 "information you already have."
-            ), duration)
+            ), duration, scope.children)
             return
         if not text.strip():
             text = (
                 f"Tool '{call.name}' returned no results. "
                 "The information you requested was not found."
             )
-        yield from self._finish_call(call, "ok", text, duration)
+        yield from self._finish_call(call, "ok", text, duration, scope.children)
 
-    def _finish_call(self, call: PendingCall, status: str, text: str, duration: float = 0.0):
-        call.record = ToolCallRecord(call.name, call.arguments, text, status, duration)
+    def _finish_call(
+        self, call: PendingCall, status: str, text: str, duration: float = 0.0, children: Optional[list] = None
+    ):
+        call.record = ToolCallRecord(call.name, call.arguments, text, status, duration, children or [])
         call.status = "done"
         self.hooks.on_tool_end(call.record)
         yield Emit(StreamEvent("tool_end", record=call.record))
+        self._flush()
+        yield from self._checkpoint()
 
     def _flush(self) -> None:
         """Report finished calls to the model, in the order it requested them."""

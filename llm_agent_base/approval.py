@@ -1,4 +1,4 @@
-"""Opt-in confirmation for tools that should not run unchecked."""
+"""Markers for tools: which need approval, and which must run alone."""
 from typing import Any, Callable, Optional
 
 from .results import ToolCall
@@ -17,6 +17,7 @@ PAUSE = _Pause()
 ApprovalHandler = Callable[[ToolCall], Any]
 
 _MARKER = "__requires_approval__"
+_ALONE_MARKER = "__run_alone__"
 
 
 def requires_approval(fn: Callable) -> Callable:
@@ -27,6 +28,19 @@ def requires_approval(fn: Callable) -> Callable:
     """
     setattr(fn, _MARKER, True)
     return fn
+
+
+def run_alone(fn: Callable) -> Callable:
+    """Mark a tool that must not run at the same time as other tools.
+
+    Only matters on agents with ``max_parallel_tools`` above 1.
+    """
+    setattr(fn, _ALONE_MARKER, True)
+    return fn
+
+
+def runs_alone(fn: Callable) -> bool:
+    return getattr(fn, _ALONE_MARKER, False) is True
 
 
 def needs_approval(fn: Callable) -> bool:

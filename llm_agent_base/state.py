@@ -141,11 +141,11 @@ def digest(messages: list) -> str:
 
 
 def _record_to_dict(record: ToolCallRecord) -> dict:
-    return dict(vars(record))
+    return {**vars(record), "children": [_result_to_dict(child) for child in record.children]}
 
 
 def _record_from_dict(data: dict) -> ToolCallRecord:
-    return ToolCallRecord(**data)
+    return ToolCallRecord(**{**data, "children": [_result_from_dict(c) for c in data["children"]]})
 
 
 def _result_to_dict(result: RunResult) -> dict:

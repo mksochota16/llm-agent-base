@@ -8,7 +8,7 @@ from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Un
 
 from ._drivers import Loop, drive_async, drive_sync, stream_async, stream_sync
 from ._loop import LoopConfig, ToolLoop, denial
-from ._scope import current_scope
+from ._scope import current_scope, enter_run
 from .approval import ApprovalHandler, check_approval_handler
 from .context import ContextPolicy
 from .knowledge_base import DocumentChunk, KnowledgeBase
@@ -116,6 +116,8 @@ class AgentBase:
         limits: Optional[RunLimits] = None,
         checkpoint: Optional[Callable[[RunState], Any]] = None,
         context: Optional[ContextPolicy] = None,
+        max_parallel_tools: int = 1,
+        max_agent_depth: Optional[int] = None,
     ):
         if embedding_llm_config is not None and not knowledge_folder_path:
             raise ValueError(
@@ -127,6 +129,10 @@ class AgentBase:
                 "attachment_budget_chars must be a positive integer or None, "
                 f"got {attachment_budget_chars}"
             )
+        if max_parallel_tools < 1:
+            raise ValueError(f"max_parallel_tools must be at least 1, got {max_parallel_tools}")
+        if max_agent_depth is not None and max_agent_depth < 0:
+            raise ValueError(f"max_agent_depth must not be negative, got {max_agent_depth}")
         if output_retries < 0:
             raise ValueError(f"output_retries must not be negative, got {output_retries}")
         self.system_prompt = system_prompt
@@ -151,6 +157,8 @@ class AgentBase:
         self.limits = limits
         self.checkpoint = checkpoint
         self.context = context
+        self.max_parallel_tools = max_parallel_tools
+        self.max_agent_depth = max_agent_depth
         self.output_retries = output_retries
         self._output = OutputSpec(output_type) if output_type is not None else None
         self._client = llm_config.build_client()
@@ -182,13 +190,16 @@ class AgentBase:
         self._tools[fn.__name__] = (fn, build_tool_schema(fn))
         return fn
 
-    def as_tool(self, name: str, description: str) -> Callable[[str], str]:
+    def as_tool(self, name: str, description: str, use_async: bool = False) -> Callable[[str], Any]:
         """Wrap this agent as a tool function that another agent can call.
 
         Pass the result to ``register_tool`` or ``extra_tools``. Every call is an
         independent :meth:`run`: the agent sees only the task text it is given,
         and no conversation history. ``description`` tells the calling model when
         to delegate.
+
+        With ``use_async`` the wrapped agent runs through :meth:`arun`, so it can
+        use async tools. The calling agent then has to run async as well.
         """
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
             raise ValueError(
@@ -199,6 +210,10 @@ class AgentBase:
 
         def delegate(task: str) -> str:
             return self.run(task)
+
+        if use_async:
+            async def delegate(task: str) -> str:
+                return await self.arun(task)
 
         delegate.__name__ = delegate.__qualname__ = name
         delegate.__doc__ = (
@@ -414,12 +429,15 @@ class AgentBase:
             limits=self.limits,
             checkpoint=self.checkpoint,
             context=self.context,
+            max_parallel_tools=self.max_parallel_tools,
             nested=current_scope.get() is not None,
+            depth_left=enter_run(state.result, self.max_agent_depth),
         )
         return ToolLoop(config, state).run()
 
     def _single_call(self, state: RunState) -> Loop:
         """Like :meth:`_loop`, for ``ask()``: one answer, and no run features."""
+        enter_run(state.result, None)
         config = LoopConfig(
             self.llm_config.model,
             {},
