@@ -4,7 +4,7 @@ from .approval import requires_approval
 from .knowledge_base import DocumentChunk, KnowledgeBase
 from .llm_connection_config import LLMConnectionConfig
 from .output import OutputValidationError
-from .results import AgentHooks, RunResult, ToolCall, ToolCallRecord, Usage
+from .results import AgentHooks, RunResult, StreamEvent, ToolCall, ToolCallRecord, Usage
 from .tool_calling import build_tool_schema, execute_tool_loop
 
 __all__ = [
@@ -16,6 +16,7 @@ __all__ = [
     "LLMConnectionConfig",
     "OutputValidationError",
     "RunResult",
+    "StreamEvent",
     "ToolCall",
     "ToolCallRecord",
     "Usage",

@@ -5,10 +5,10 @@ import time
 from enum import Enum
 from typing import Callable, Literal, Union, get_args, get_origin, get_type_hints
 
-from ._drivers import Invoke, LLMRequest, Loop, drive_sync
+from ._drivers import Emit, Invoke, LLMRequest, Loop, drive_sync
 from .approval import ApprovalHandler, check_approval_handler, needs_approval
 from .output import OutputSpec, OutputValidationError
-from .results import AgentHooks, RunResult, ToolCall, ToolCallRecord
+from .results import AgentHooks, RunResult, StreamEvent, ToolCall, ToolCallRecord
 
 _MAX_TEXT_TOOL_CALLS = 5
 _MAX_ITERATIONS = 10
@@ -341,6 +341,7 @@ def _run_tool(
 ):
     """Run one tool call; return its :class:`ToolCallRecord` and any exception."""
     hooks.on_tool_start(call)
+    yield Emit(StreamEvent("tool_start", call=call))
     status, duration, error, denial = "ok", 0.0, None, None
     if fn is not None and bad_arguments is None and needs_approval(fn):
         denial = yield from _request_approval(call, approval_handler)
@@ -367,6 +368,7 @@ def _run_tool(
         duration = time.perf_counter() - started
     record = ToolCallRecord(call.name, call.arguments, result, status, duration)
     hooks.on_tool_end(record)
+    yield Emit(StreamEvent("tool_end", record=record))
     return record, error
 
 
@@ -429,7 +431,14 @@ def tool_loop(
             kwargs["response_format"] = response_format
 
         hooks.on_llm_start(messages)
-        response = yield LLMRequest(kwargs)
+        if output is not None:
+            live_text = "none"  # only show an answer that validated
+        elif tools and forced is None:
+            live_text = "until_json"  # it may turn out to be an inline tool call
+        else:
+            live_text = "all"
+        request = LLMRequest(kwargs, live_text)
+        response = yield request
         hooks.on_llm_end(response)
         iterations += 1
         outcome.llm_calls += 1
@@ -439,6 +448,8 @@ def tool_loop(
 
         if forced is None and choice.finish_reason == "tool_calls" and msg.tool_calls:
             messages.append(msg)
+            if held := (getattr(msg, "content", None) or "")[request.streamed_chars:]:
+                yield Emit(StreamEvent("text", text=held))
             if not offer_tools:
                 overtime += 1
             # Some providers keep calling tools that are no longer offered.
@@ -501,6 +512,8 @@ def tool_loop(
                         ),
                     })
                     continue
+            if held := outcome.text[request.streamed_chars:]:
+                yield Emit(StreamEvent("text", text=held))
             if getattr(choice, "finish_reason", None) == "length":
                 outcome.stop_reason = "length"
             elif forced is not None:

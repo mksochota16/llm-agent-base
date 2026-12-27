@@ -22,6 +22,7 @@ pip install llm-agent-base
 - **RAG** — ingest a folder of documents (`.txt`, `.md`, `.json`, `.pdf`) into a FAISS vector index and inject relevant chunks into every prompt
 - **Incremental re-indexing** — edit a document and only that file is re-embedded; unchanged chunks keep their vectors
 - **Knowledge search tool** — when a knowledge base is configured, the agent automatically gains a `search_knowledge` tool (semantic/vector) and a `read_knowledge_files` tool (keyword search returning full file contents); both are optional and independently toggleable
+- **Streaming and async** — receive text and tool events as they happen, and use `async` tools
 - **Agents as tools** — let one agent delegate tasks to another
 - **Pipelines** — chain multiple agents so each agent's output becomes the next agent's input
 - **Temperature control** — set per-agent temperature for precise or creative responses
@@ -428,6 +429,55 @@ for record in result.tool_calls:
     print(record.name, record.arguments, record.status, record.duration)
 ```
 
+### Streaming
+
+`run_stream()` and `chat_stream()` yield events while the agent works:
+
+```python
+for event in agent.run_stream("What is the weather in Tokyo?"):
+    if event.type == "text":
+        print(event.text, end="", flush=True)
+    elif event.type == "tool_start":
+        print(f"\n[{event.call.name}...]")
+    elif event.type == "result":
+        print("\ntokens:", event.result.usage.total_tokens)
+```
+
+| `event.type` | Field | Meaning |
+|---|---|---|
+| `"text"` | `text` | Next piece of the model's text, including remarks made between tool calls |
+| `"tool_start"` | `call` | A tool is about to run |
+| `"tool_end"` | `record` | A tool finished, failed or was denied |
+| `"result"` | `result` | The final `RunResult`; always the last event |
+
+When the agent has tools, text from the first `{` onward arrives in one piece at the end of the response, because it might be an inline tool call that should not be shown. With `output_type`, text is sent only after it has been validated. `chat_stream()` adds the turn to the history once the stream completes, so a stream you abandon is not remembered.
+
+If your provider rejects the `stream_options` parameter, set `stream_usage=False` on `LLMConnectionConfig`. Token usage then stays at zero for streamed calls.
+
+### Async
+
+Every call method has an async version with an `a` prefix: `arun`, `achat`, `aask`, their `_detailed` forms, `arun_stream` and `achat_stream`.
+
+```python
+import asyncio
+
+@agent.register_tool
+async def fetch_status(service: str) -> str:
+    """Return the current status of a service."""
+    ...
+
+async def main():
+    print(await agent.arun("Is the billing service healthy?"))
+
+    async for event in agent.arun_stream("And the search service?"):
+        if event.type == "text":
+            print(event.text, end="")
+
+asyncio.run(main())
+```
+
+Async tools and approval handlers are awaited. Sync tools run in a worker thread so they do not block the event loop, which means they must not depend on running in the main thread. Async tools work only with the async methods; when a sync call reaches one, the model is told that the tool failed. Hooks are always plain functions. Do not run several `achat()` calls on one agent at the same time, since they share one conversation history.
+
 ### Validated output
 
 Pass `output_type` to get a validated Python object instead of text you have to parse yourself. It accepts a Pydantic model or any type Pydantic can validate, such as `list[Finding]`:
@@ -525,6 +575,10 @@ agent = AgentBase(..., debug=True)
 [debug] tool 'get_weather' args={'city': 'Tokyo'} result=The weather in Tokyo is sunny and 22°C.
 ```
 
+## Upgrading to 0.4.0
+
+No changes are needed. Code written for 0.3.x keeps working and sends the same requests, and every new feature is off until you use it. Two edge cases behave differently: a provider that keeps calling tools after they are withdrawn no longer causes an endless loop, and an `async def` tool called through `run()` now reports an error to the model instead of the text of a coroutine object.
+
 ## Upgrading to 0.3.0
 
 The knowledge index catalog is now stored as `catalog.json` instead of `catalog.pkl`. Loading an index required unpickling it, which meant a saved index could execute arbitrary code — so the pickle path was removed rather than kept as a fallback.
@@ -549,6 +603,7 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `embedding_model` | `str` | `"openai/text-embedding-3-small"` | Model used for RAG embeddings |
 | `max_retries` | `int` | `3` | Retries on 429/5xx/connection errors, with exponential backoff and jitter |
 | `timeout` | `float \| None` | `None` | Per-request timeout in seconds (SDK default when omitted) |
+| `stream_usage` | `bool` | `True` | Request token usage when streaming; turn off if the provider rejects `stream_options` |
 
 ### `AgentBase`
 
@@ -582,6 +637,8 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `run(prompt, files, extra_tools)` | Full agentic loop — knowledge retrieval + tool calling until text response; `extra_tools` apply to this call only |
 | `chat(message, files, extra_tools)` | Like `run()` but accumulates conversation history across calls |
 | `run_detailed(...)`, `chat_detailed(...)`, `ask_detailed(...)` | Same as `run()`, `chat()` and `ask()` but return a `RunResult` |
+| `run_stream(...)`, `chat_stream(...)` | Same as `run()` and `chat()` but yield `StreamEvent` objects |
+| `arun`, `achat`, `aask`, ... | Async version of each call method above |
 | `reset_conversation()` | Clear the stored conversation history |
 | `register_tool(fn)` | Register a function as a tool; usable as a decorator |
 | `as_tool(name, description)` | Wrap the agent as a tool function for another agent |
@@ -607,7 +664,7 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `AgentPipelineBase` | Chains multiple `AgentBase` instances in sequence |
 | `KnowledgeBase` | Document ingestion, embedding, and FAISS retrieval; `sync()` re-embeds only changed files |
 | `DocumentChunk` | Dataclass representing a retrieved text chunk, including its `score` |
-| `RunResult`, `Usage`, `ToolCall`, `ToolCallRecord` | Types describing the outcome of a call |
+| `RunResult`, `StreamEvent`, `Usage`, `ToolCall`, `ToolCallRecord` | Types describing the outcome of a call |
 | `OutputValidationError` | Raised when an answer still does not match `output_type` after all retries |
 | `AgentHooks` | Base class for callbacks |
 | `requires_approval` | Decorator marking a tool that needs approval before each call |

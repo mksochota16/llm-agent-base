@@ -1,6 +1,6 @@
 """Public types describing what happened during an agent call."""
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 
 @dataclass
@@ -62,6 +62,23 @@ class RunResult:
 
     def __str__(self) -> str:
         return self.text
+
+
+@dataclass(frozen=True)
+class StreamEvent:
+    """One step of a streaming call. The field matching ``type`` is set:
+
+    - ``"text"``: ``text`` holds the next piece of the model's text
+    - ``"tool_start"``: ``call`` is about to run
+    - ``"tool_end"``: ``record`` describes the finished call
+    - ``"result"``: ``result`` is the :class:`RunResult`; always the last event
+    """
+
+    type: Literal["text", "tool_start", "tool_end", "result"]
+    text: str = ""
+    call: Optional[ToolCall] = None
+    record: Optional[ToolCallRecord] = None
+    result: Optional[RunResult] = None
 
 
 class AgentHooks:

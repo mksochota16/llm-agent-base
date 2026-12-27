@@ -1,15 +1,17 @@
+import asyncio
 import base64
 import mimetypes
 import re
+from contextlib import aclosing
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional, Union
+from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Union
 
-from ._drivers import Loop, drive_sync
+from ._drivers import Loop, drive_async, drive_sync, stream_async, stream_sync
 from .approval import ApprovalHandler, check_approval_handler
 from .knowledge_base import DocumentChunk, KnowledgeBase
 from .llm_connection_config import LLMConnectionConfig
 from .output import OutputSpec
-from .results import AgentHooks, RunResult
+from .results import AgentHooks, RunResult, StreamEvent
 from .tool_calling import _MAX_ITERATIONS, build_tool_schema, tool_loop
 
 # Tool name -> (callable, JSON schema)
@@ -134,6 +136,7 @@ class AgentBase:
         self.output_retries = output_retries
         self._output = OutputSpec(output_type) if output_type is not None else None
         self._client = llm_config.build_client()
+        self._async_clients: dict = {}  # event loop -> client
         self._kb: Optional[KnowledgeBase] = None
         self._tools: dict[str, tuple[Callable, dict]] = {}
         self._conversation_messages: list[dict] = []
@@ -383,6 +386,21 @@ class AgentBase:
             approval_handler=self.approval_handler,
         )
 
+    def _async_client(self):
+        # Pooled connections belong to the event loop that opened them, so a
+        # client cannot be reused across separate asyncio.run() calls.
+        for loop in list(self._async_clients):
+            if loop.is_closed():
+                self._async_clients.pop(loop, None)
+        loop = asyncio.get_running_loop()
+        if loop not in self._async_clients:
+            self._async_clients[loop] = self.llm_config.build_async_client()
+        return self._async_clients[loop]
+
+    async def _build_messages_async(self, prompt: str, files: Optional[list[str]], history: list) -> list:
+        # Retrieval and file reads block, so keep them off the event loop.
+        return await asyncio.to_thread(self._build_messages, prompt, files, history)
+
     def _remember(self, user_message: dict, response: str) -> None:
         self._conversation_messages.append(user_message)
         self._conversation_messages.append({"role": "assistant", "content": response})
@@ -466,3 +484,131 @@ class AgentBase:
         tools = self._merge_tools(extra_tools)
         messages = self._build_messages(prompt, files, [])
         return drive_sync(self._client, self._loop(messages, tools))
+
+    # Streaming: the same calls, reported event by event.
+
+    def run_stream(
+        self,
+        prompt: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> Iterator[StreamEvent]:
+        """Like :meth:`run`, yielding :class:`StreamEvent` objects as they happen.
+
+        The last event has type ``"result"`` and carries the :class:`RunResult`.
+        Nothing happens until the returned iterator is consumed.
+        """
+        tools = self._merge_tools(extra_tools)
+        messages = self._build_messages(prompt, files, [])
+        yield from stream_sync(
+            self._client, self._loop(messages, tools), self.llm_config.stream_usage, lambda result: None
+        )
+
+    def chat_stream(
+        self,
+        message: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> Iterator[StreamEvent]:
+        """Like :meth:`chat`, yielding events as :meth:`run_stream` does.
+
+        The turn is added to the conversation history only once it completes, so
+        a stream that is abandoned early leaves no trace in it.
+        """
+        tools = self._merge_tools(extra_tools)
+        messages = self._build_messages(message, files, self._conversation_messages)
+        user_message = messages[-1]
+        yield from stream_sync(
+            self._client, self._loop(messages, tools), self.llm_config.stream_usage,
+            lambda result: self._remember(user_message, result.text),
+        )
+
+    # Async: each method mirrors the one without the leading "a". Async tools
+    # are awaited; sync tools run in a worker thread.
+
+    async def arun(
+        self,
+        prompt: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> str:
+        """Async version of :meth:`run`."""
+        return (await self.arun_detailed(prompt, files, extra_tools)).text
+
+    async def arun_detailed(
+        self,
+        prompt: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> RunResult:
+        """Async version of :meth:`run_detailed`."""
+        tools = self._merge_tools(extra_tools)
+        messages = await self._build_messages_async(prompt, files, [])
+        return await drive_async(self._async_client(), self._loop(messages, tools))
+
+    async def achat(
+        self,
+        message: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> str:
+        """Async version of :meth:`chat`."""
+        return (await self.achat_detailed(message, files, extra_tools)).text
+
+    async def achat_detailed(
+        self,
+        message: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> RunResult:
+        """Async version of :meth:`chat_detailed`."""
+        tools = self._merge_tools(extra_tools)
+        messages = await self._build_messages_async(message, files, self._conversation_messages)
+        user_message = messages[-1]
+        result = await drive_async(self._async_client(), self._loop(messages, tools))
+        self._remember(user_message, result.text)
+        return result
+
+    async def aask(self, prompt: str, files: Optional[list[str]] = None) -> str:
+        """Async version of :meth:`ask`."""
+        return (await self.aask_detailed(prompt, files)).text
+
+    async def aask_detailed(self, prompt: str, files: Optional[list[str]] = None) -> RunResult:
+        """Async version of :meth:`ask_detailed`."""
+        messages = await self._build_messages_async(prompt, files, [])
+        return await drive_async(self._async_client(), self._loop(messages, {}, single_call=True))
+
+    async def arun_stream(
+        self,
+        prompt: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> AsyncIterator[StreamEvent]:
+        """Async version of :meth:`run_stream`."""
+        tools = self._merge_tools(extra_tools)
+        messages = await self._build_messages_async(prompt, files, [])
+        # aclosing: release the connection at once if the consumer stops early.
+        async with aclosing(stream_async(
+            self._async_client(), self._loop(messages, tools), self.llm_config.stream_usage,
+            lambda result: None,
+        )) as events:
+            async for event in events:
+                yield event
+
+    async def achat_stream(
+        self,
+        message: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> AsyncIterator[StreamEvent]:
+        """Async version of :meth:`chat_stream`."""
+        tools = self._merge_tools(extra_tools)
+        messages = await self._build_messages_async(message, files, self._conversation_messages)
+        user_message = messages[-1]
+        # aclosing: release the connection at once if the consumer stops early.
+        async with aclosing(stream_async(
+            self._async_client(), self._loop(messages, tools), self.llm_config.stream_usage,
+            lambda result: self._remember(user_message, result.text),
+        )) as events:
+            async for event in events:
+                yield event
