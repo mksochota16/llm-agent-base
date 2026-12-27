@@ -24,6 +24,7 @@ pip install llm-agent-base
 - **Pipelines** — chain multiple agents so each agent's output becomes the next agent's input
 - **Temperature control** — set per-agent temperature for precise or creative responses
 - **Response format** — enforce JSON output or structured schemas via the OpenAI response format API
+- **Validated output** — get answers as Pydantic objects, with automatic correction retries
 - **Detailed results and hooks** — inspect token usage, tool calls and the stop reason, or follow a call as it runs
 - **Debug mode** — optional logging of tool calls and knowledge retrievals
 
@@ -402,6 +403,30 @@ for record in result.tool_calls:
     print(record.name, record.arguments, record.status, record.duration)
 ```
 
+### Validated output
+
+Pass `output_type` to get a validated Python object instead of text you have to parse yourself. It accepts a Pydantic model or any type Pydantic can validate, such as `list[Finding]`:
+
+```python
+from pydantic import BaseModel
+
+class Finding(BaseModel):
+    title: str
+    severity: int
+
+agent = AgentBase(
+    system_prompt="Extract the finding from the report.",
+    llm_config=config,
+    output_type=Finding,
+)
+
+finding = agent.run_detailed("...").parsed  # a Finding instance
+```
+
+The JSON Schema is added to the system prompt, so this also works with providers that lack native structured output. You can still set `response_format` alongside it. When an answer does not validate, the errors are sent back to the model, up to `output_retries` times (default 2). After that, `OutputValidationError` is raised, with the raw answer in its `text` attribute.
+
+`run()`, `chat()` and `ask()` validate too, but keep returning the raw text. Requires Pydantic 2.
+
 ### Hooks
 
 Subclass `AgentHooks` to log, trace or stop a call while it runs. Override only the methods you need:
@@ -503,6 +528,8 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `attachment_budget_chars` | `int \| None` | `None` | Max characters inlined per text/PDF attachment; longer files keep only their head and tail (unlimited when `None`) |
 | `debug` | `bool` | `False` | Print tool calls and retrievals to stdout |
 | `hooks` | `AgentHooks \| None` | `None` | Callbacks fired around model requests and tool calls |
+| `output_type` | `Any` | `None` | Pydantic model or type the final answer must match; the object is in `RunResult.parsed` |
+| `output_retries` | `int` | `2` | How many times an invalid answer is sent back for correction |
 
 | Method | Description |
 |---|---|
@@ -535,6 +562,7 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `KnowledgeBase` | Document ingestion, embedding, and FAISS retrieval; `sync()` re-embeds only changed files |
 | `DocumentChunk` | Dataclass representing a retrieved text chunk, including its `score` |
 | `RunResult`, `Usage`, `ToolCall`, `ToolCallRecord` | Types describing the outcome of a call |
+| `OutputValidationError` | Raised when an answer still does not match `output_type` after all retries |
 | `AgentHooks` | Base class for callbacks |
 | `build_tool_schema` | Builds an OpenAI-compatible tool schema from a function's hints and docstring |
 | `execute_tool_loop` | Runs the agentic tool-calling loop against any OpenAI-compatible client; handles both structural `tool_calls` and inline JSON text tool calls |

@@ -6,6 +6,7 @@ from enum import Enum
 from typing import Callable, Literal, Union, get_args, get_origin, get_type_hints
 
 from ._drivers import Invoke, LLMRequest, Loop, drive_sync
+from .output import OutputSpec, OutputValidationError
 from .results import AgentHooks, RunResult, ToolCall, ToolCallRecord
 
 _MAX_TEXT_TOOL_CALLS = 5
@@ -369,10 +370,14 @@ def tool_loop(
     max_iterations: int = _MAX_ITERATIONS,
     hooks: AgentHooks | None = None,
     single_call: bool = False,
+    output: OutputSpec | None = None,
+    output_retries: int = 0,
 ) -> Loop:
     """The agentic loop, as a generator of effects for a driver to perform.
 
     With ``single_call`` the first response is the answer, whatever it holds.
+    With ``output`` the answer is validated, and sent back for correction up to
+    ``output_retries`` times.
     See :func:`execute_tool_loop` for the behaviour of the loop itself.
     """
     hooks = hooks or AgentHooks()
@@ -449,6 +454,25 @@ def tool_loop(
 
         if found is None:
             outcome.text = content or ""
+            if output is not None:
+                try:
+                    outcome.parsed = output.parse(outcome.text)
+                except OutputValidationError as e:
+                    if output_retries <= 0:
+                        raise
+                    output_retries -= 1
+                    if debug:
+                        print(f"[debug] output failed validation; retrying:\n{e.errors}")
+                    messages.append({"role": "assistant", "content": outcome.text or "(empty answer)"})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Your answer does not conform to the required JSON "
+                            f"Schema:\n{e.errors}\n"
+                            "Reply with the corrected JSON only."
+                        ),
+                    })
+                    continue
             if getattr(choice, "finish_reason", None) == "length":
                 outcome.stop_reason = "length"
             elif forced is not None:

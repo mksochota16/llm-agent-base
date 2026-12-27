@@ -1,11 +1,12 @@
 import base64
 import mimetypes
 from pathlib import Path
-from typing import Callable, Literal, Optional, Union
+from typing import Any, Callable, Literal, Optional, Union
 
 from ._drivers import Loop, drive_sync
 from .knowledge_base import DocumentChunk, KnowledgeBase
 from .llm_connection_config import LLMConnectionConfig
+from .output import OutputSpec
 from .results import AgentHooks, RunResult
 from .tool_calling import _MAX_ITERATIONS, build_tool_schema, tool_loop
 
@@ -93,6 +94,8 @@ class AgentBase:
         embedding_llm_config: Optional[LLMConnectionConfig] = None,
         attachment_budget_chars: Optional[int] = None,
         hooks: Optional[AgentHooks] = None,
+        output_type: Any = None,
+        output_retries: int = 2,
     ):
         if embedding_llm_config is not None and not knowledge_folder_path:
             raise ValueError(
@@ -104,6 +107,8 @@ class AgentBase:
                 "attachment_budget_chars must be a positive integer or None, "
                 f"got {attachment_budget_chars}"
             )
+        if output_retries < 0:
+            raise ValueError(f"output_retries must not be negative, got {output_retries}")
         self.system_prompt = system_prompt
         self.llm_config = llm_config
         # Connection used for all knowledge-base embedding calls (ingest, sync,
@@ -122,6 +127,8 @@ class AgentBase:
         # Per-file cap on attached text/PDF content; None means no limit.
         self.attachment_budget_chars = attachment_budget_chars
         self.hooks = hooks
+        self.output_retries = output_retries
+        self._output = OutputSpec(output_type) if output_type is not None else None
         self._client = llm_config.build_client()
         self._kb: Optional[KnowledgeBase] = None
         self._tools: dict[str, tuple[Callable, dict]] = {}
@@ -319,6 +326,8 @@ class AgentBase:
         if chunks:
             context = "\n\n".join(f"[{c.source}]\n{c.text}" for c in chunks)
             system = f"{system}\n\n<context>\n{context}\n</context>"
+        if self._output is not None:
+            system = f"{system}\n\n{self._output.instructions}"
         content = _build_user_content(prompt, files, self.attachment_budget_chars)
         return [
             {"role": "system", "content": system},
@@ -337,6 +346,8 @@ class AgentBase:
             max_iterations=self.max_iterations,
             hooks=self.hooks,
             single_call=single_call,
+            output=self._output,
+            output_retries=self.output_retries,
         )
 
     def _remember(self, user_message: dict, response: str) -> None:
