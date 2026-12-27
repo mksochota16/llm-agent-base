@@ -2,7 +2,7 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
-from openai import OpenAI
+from openai import AsyncOpenAI, OpenAI
 
 
 @dataclass
@@ -13,6 +13,9 @@ class LLMConnectionConfig:
     embedding_model: str = "openai/text-embedding-3-small"
     max_retries: int = 3
     timeout: Optional[float] = None
+    # Ask for token usage when streaming. Turn off for providers that reject
+    # the ``stream_options`` parameter.
+    stream_usage: bool = True
 
     def get_api_key(self) -> str:
         key = self.api_key or os.environ.get("OPENROUTER_API_KEY")
@@ -27,6 +30,13 @@ class LLMConnectionConfig:
         which honours ``Retry-After`` and covers connection errors, timeouts,
         429s and 5xx. The SDK default is 2; this raises it to 3.
         """
+        return OpenAI(**self._client_kwargs())
+
+    def build_async_client(self) -> AsyncOpenAI:
+        """Build the client used by the async methods, with the same settings."""
+        return AsyncOpenAI(**self._client_kwargs())
+
+    def _client_kwargs(self) -> dict:
         kwargs: dict = {
             "api_key": self.get_api_key(),
             "base_url": self.base_url,
@@ -34,4 +44,4 @@ class LLMConnectionConfig:
         }
         if self.timeout is not None:
             kwargs["timeout"] = self.timeout
-        return OpenAI(**kwargs)
+        return kwargs

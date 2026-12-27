@@ -17,13 +17,21 @@ pip install llm-agent-base
 - **Conversational chat** — `chat()` maintains conversation history across calls; `reset_conversation()` starts fresh
 - **File attachments** — pass images, PDFs, and text files directly to `ask()`, `run()`, or `chat()` via the `files` parameter
 - **Tool calling** — register plain Python functions as LLM-callable tools; schemas are built automatically from type hints and docstrings, including per-parameter descriptions and enum values
+- **Tool approval** — require a person or policy to confirm sensitive tool calls
 - **Robust inline tool calls** — handles models that emit tool calls as JSON text (e.g. GLM), including batched and variant-encoded arguments, while gating on the tool registry so genuine JSON output is never mistaken for a malformed call
 - **RAG** — ingest a folder of documents (`.txt`, `.md`, `.json`, `.pdf`) into a FAISS vector index and inject relevant chunks into every prompt
 - **Incremental re-indexing** — edit a document and only that file is re-embedded; unchanged chunks keep their vectors
 - **Knowledge search tool** — when a knowledge base is configured, the agent automatically gains a `search_knowledge` tool (semantic/vector) and a `read_knowledge_files` tool (keyword search returning full file contents); both are optional and independently toggleable
+- **Streaming and async** — receive text and tool events as they happen, and use `async` tools
+- **Agents as tools** — let one agent delegate tasks to another
+- **Long runs** — token and time limits, saved state, pausing for approval and compaction of old context
+- **Agent teams** — run several specialists or tools at once
+- **Planning and review** — a visible task list, and a check of the answer before you get it
 - **Pipelines** — chain multiple agents so each agent's output becomes the next agent's input
 - **Temperature control** — set per-agent temperature for precise or creative responses
 - **Response format** — enforce JSON output or structured schemas via the OpenAI response format API
+- **Validated output** — get answers as Pydantic objects, with automatic correction retries
+- **Detailed results and hooks** — inspect token usage, tool calls and the stop reason, or follow a call as it runs
 - **Debug mode** — optional logging of tool calls and knowledge retrievals
 
 ## Quick start
@@ -171,6 +179,29 @@ agent.run(
 ```
 
 Extra tools are offered for that call only and never stored on the agent, so concurrent `run()` calls on one agent can each carry their own. With `chat()`, pass them again on every turn that needs them. A name that is already registered raises `ValueError`. `ask()` does no tool calling and has no such parameter.
+
+#### Tool approval
+
+Mark tools that should not run unchecked with `@requires_approval`, and give the agent an `approval_handler` that decides on each call:
+
+```python
+from llm_agent_base import requires_approval
+
+def confirm(call):
+    if call.arguments.get("path", "").startswith("/protected"):
+        return "that folder is read-only"  # denied, and the model is told why
+    return input(f"Allow {call.name}({call.arguments})? [y/N] ") == "y"
+
+agent = AgentBase(..., approval_handler=confirm)
+
+@agent.register_tool
+@requires_approval
+def delete_file(path: str) -> str:
+    """Delete a file."""
+    ...
+```
+
+Only a return value of exactly `True` approves. A string denies the call with that reason, and anything else denies it. The model is told about a denial and continues without the tool. If a marked tool is available and no handler is set, `run()` and `chat()` raise `ValueError` instead of running it. An exception in the handler aborts the call. The marker also works on `extra_tools`.
 
 ### Conversational chat
 
@@ -385,6 +416,246 @@ agent = AgentBase(..., attachment_budget_chars=200_000)
 
 The limit applies to each file separately, not to the whole message, and the marker is added on top of it. Images are never truncated.
 
+### Detailed results
+
+`run()`, `chat()` and `ask()` return the answer as a string. To see what happened along the way, use `run_detailed()`, `chat_detailed()` or `ask_detailed()`, which take the same arguments and return a `RunResult`:
+
+```python
+result = agent.run_detailed("What is the weather in Tokyo?")
+
+result.text                # the same string run() returns
+result.stop_reason         # "completed", "length", "max_iterations", "tool_call_limit", ...
+result.usage.total_tokens  # summed over every model request (0 if the provider reports none)
+result.llm_calls           # number of model requests
+
+for record in result.tool_calls:
+    print(record.name, record.arguments, record.status, record.duration)
+```
+
+### Streaming
+
+`run_stream()` and `chat_stream()` yield events while the agent works:
+
+```python
+for event in agent.run_stream("What is the weather in Tokyo?"):
+    if event.type == "text":
+        print(event.text, end="", flush=True)
+    elif event.type == "tool_start":
+        print(f"\n[{event.call.name}...]")
+    elif event.type == "result":
+        print("\ntokens:", event.result.usage.total_tokens)
+```
+
+| `event.type` | Field | Meaning |
+|---|---|---|
+| `"text"` | `text` | Next piece of the model's text, including remarks made between tool calls |
+| `"tool_start"` | `call` | A tool is about to run |
+| `"tool_end"` | `record` | A tool finished, failed or was denied |
+| `"plan"` | `plan` | The task list changed (only with `planning`) |
+| `"result"` | `result` | The final `RunResult`; always the last event |
+
+When the agent has tools, text from the first `{` onward arrives in one piece at the end of the response, because it might be an inline tool call that should not be shown. With `output_type` or a `reviewer`, an answer is sent only after it has passed. `chat_stream()` adds the turn to the history once the stream completes, so a stream you abandon is not remembered.
+
+If your provider rejects the `stream_options` parameter, set `stream_usage=False` on `LLMConnectionConfig`. Token usage then stays at zero for streamed calls.
+
+### Async
+
+Every call method has an async version with an `a` prefix: `arun`, `achat`, `aask`, their `_detailed` forms, `arun_stream` and `achat_stream`.
+
+```python
+import asyncio
+
+@agent.register_tool
+async def fetch_status(service: str) -> str:
+    """Return the current status of a service."""
+    ...
+
+async def main():
+    print(await agent.arun("Is the billing service healthy?"))
+
+    async for event in agent.arun_stream("And the search service?"):
+        if event.type == "text":
+            print(event.text, end="")
+
+asyncio.run(main())
+```
+
+Async tools and approval handlers are awaited. Sync tools run in a worker thread so they do not block the event loop, which means they must not depend on running in the main thread. Async tools work only with the async methods; when a sync call reaches one, the model is told that the tool failed. Hooks are always plain functions. Do not run several `achat()` calls on one agent at the same time, since they share one conversation history.
+
+### Validated output
+
+Pass `output_type` to get a validated Python object instead of text you have to parse yourself. It accepts a Pydantic model or any type Pydantic can validate, such as `list[Finding]`:
+
+```python
+from pydantic import BaseModel
+
+class Finding(BaseModel):
+    title: str
+    severity: int
+
+agent = AgentBase(
+    system_prompt="Extract the finding from the report.",
+    llm_config=config,
+    output_type=Finding,
+)
+
+finding = agent.run_detailed("...").parsed  # a Finding instance
+```
+
+The JSON Schema is added to the system prompt, so this also works with providers that lack native structured output. You can still set `response_format` alongside it. When an answer does not validate, the errors are sent back to the model, up to `output_retries` times (default 2). After that, `OutputValidationError` is raised, with the raw answer in its `text` attribute.
+
+`run()`, `chat()` and `ask()` validate too, but keep returning the raw text. Requires Pydantic 2.
+
+### Hooks
+
+Subclass `AgentHooks` to log, trace or stop a call while it runs. Override only the methods you need:
+
+```python
+from llm_agent_base import AgentHooks
+
+class Tracer(AgentHooks):
+    def on_tool_start(self, call):
+        print("calling", call.name, call.arguments)
+
+    def on_tool_end(self, record):
+        print(record.name, record.status, f"{record.duration:.2f}s")
+
+agent = AgentBase(..., hooks=Tracer())
+```
+
+`on_llm_start(messages)` and `on_llm_end(response)` fire around each model request. An exception raised in a hook aborts the call, so a hook can also enforce a limit.
+
+### Agents as tools
+
+`as_tool()` lets one agent delegate to another. The lead agent decides when to call the specialist and what to ask:
+
+```python
+researcher = AgentBase(
+    system_prompt="You research questions using the knowledge base.",
+    llm_config=config,
+    knowledge_folder_path="docs/",
+)
+
+lead = AgentBase(system_prompt="Answer the user. Delegate research.", llm_config=config)
+lead.register_tool(researcher.as_tool("research", "Look up facts in the product documentation."))
+
+print(lead.run("Which regions support single sign-on?"))
+```
+
+Each delegation is a fresh `run()`: the specialist sees only the task text, not the lead agent's conversation. `result.usage` covers the lead agent only; `result.total_usage` includes the specialists, and each `ToolCallRecord` lists their results in `children`.
+
+To let specialists work at the same time, set `max_parallel_tools` on the lead. It applies whenever the model requests several tools at once:
+
+```python
+from llm_agent_base import run_alone
+
+lead = AgentBase(..., max_parallel_tools=4, max_agent_depth=2)
+
+@lead.register_tool
+@run_alone  # never overlaps with other tools
+def write_report(text: str) -> str:
+    """Save the report."""
+    ...
+```
+
+Tools then run in several threads (or as tasks in async calls), so they must be safe to run together. Results still reach the model in the order it asked for them, and hooks are called one at a time. An `approval_handler` shared by several specialists can be called by them at the same moment.
+
+`max_agent_depth` limits how many levels of agents may work below this one, which stops two agents from delegating to each other forever. It covers everything below the agent, whatever the specialists' own settings are. If a specialist uses async tools, create it with `as_tool(..., use_async=True)` and call the lead with an async method.
+
+### Long runs
+
+Each of these is set per agent and off by default. A specialist never takes over the settings of its lead, and `ask()` ignores all of them.
+
+#### Limits
+
+```python
+from llm_agent_base import RunLimits
+
+agent = AgentBase(..., limits=RunLimits(max_total_tokens=200_000, max_seconds=300, max_tool_calls=40))
+```
+
+Limits are checked between steps, so a run can end slightly above them. Once one is reached, the model is asked for a final answer from what it has, and `stop_reason` is `"token_limit"`, `"time_limit"` or `"tool_call_limit"`. Tokens used by specialists and reviewers count. If the provider reports no usage, tokens are estimated and `usage.estimated` is `True`.
+
+#### Pausing for approval
+
+An `approval_handler` can return `PAUSE` to end the run for now and let a person decide later, even in another process:
+
+```python
+from llm_agent_base import PAUSE, RunState
+
+agent = AgentBase(..., approval_handler=lambda call: PAUSE)
+
+result = agent.run_detailed("Refund order 1234.")
+if result.stop_reason == "paused":
+    saved = result.state.to_json()
+
+# Later, on an agent with the same tools:
+state = RunState.from_json(saved)
+for call in state.awaiting_approval:
+    print(call.id, call.name, call.arguments)
+
+result = agent.resume(state, decisions={state.awaiting_approval[0].id: True})
+```
+
+As with handlers, only `True` approves, and a string denies with that reason. Calls left undecided go to the handler again. `run()` and `chat()` raise `RunPaused`, which carries the `state`, because they have no answer to return. A paused `chat()` turn joins the history once it is resumed and completes. Inside an agent used as a tool, `PAUSE` counts as a denial.
+
+#### Surviving a crash
+
+`checkpoint` is called with a `RunState` whenever the run has made progress. Save it, and continue with `resume()` if the process dies:
+
+```python
+def save(state):
+    with open("run.json", "w", encoding="utf-8") as f:
+        f.write(state.to_json())
+
+agent = AgentBase(..., checkpoint=save)
+```
+
+Finished tools are not run again. A tool that was cut off half way is reported to the model as having an unknown outcome, since repeating it could do harm; pass `rerun_interrupted=True` if your tools are safe to repeat. An exception in `checkpoint` aborts the run.
+
+A saved state contains the whole conversation, including attachments and tool results, so store it as carefully as that data. Resume only states you trust, because pending tool calls in them are carried out. Pass `extra_tools` again when resuming. `resume_stream`, `aresume` and `aresume_stream` work the same way.
+
+#### Compacting long conversations
+
+```python
+from llm_agent_base import ContextPolicy
+
+agent = AgentBase(..., context=ContextPolicy(max_tokens=100_000))
+```
+
+When the next request would exceed `max_tokens`, old tool results are shortened first (`max_tool_result_chars`, default 1000). If that is not enough, older messages are replaced by a summary, which costs an extra model request. The system prompt, the current request and the last `keep_recent` messages (default 6) are never changed. Choose a limit well below the model's context window. In a chat, the history stays compacted for later turns.
+
+Pass `summarizer=LLMConnectionConfig(...)` to use a cheaper model for summaries, or a function that takes the old messages as text and returns a summary. If summarising fails, the run continues without it.
+
+### Planning and review
+
+With `planning=True` the model keeps a task list through an `update_plan` tool:
+
+```python
+agent = AgentBase(..., planning=True)
+result = agent.run_detailed("Compare the three proposals and recommend one.")
+for step in result.plan or []:
+    print(step.status, step.step)
+```
+
+Streaming calls also yield `"plan"` events. If the model answers while steps are still open, it is reminded once. Updating the plan counts as a tool call.
+
+A `Reviewer` checks each final answer before you get it. It takes a function or a separate agent:
+
+```python
+from llm_agent_base import Review, Reviewer
+
+def has_sources(request, answer):
+    return Review("http" in answer, "Add links to your sources.")
+
+critic = AgentBase(system_prompt="You are a strict fact checker.", llm_config=config)
+
+agent = AgentBase(..., reviewer=Reviewer(has_sources))
+agent = AgentBase(..., reviewer=Reviewer(critic, max_rounds=2))
+```
+
+A rejected answer goes back to the model with the feedback, up to `max_rounds` times (default 1). After that you get the last answer anyway, so check `result.review.approved`. The reviewer sees the current request and the answer, but not earlier chat turns. If it fails, the call raises. Both features cost extra tokens.
+
 ### Agent pipelines
 
 Chain agents so the output of one becomes the input of the next:
@@ -420,6 +691,14 @@ agent = AgentBase(..., debug=True)
 [debug] tool 'get_weather' args={'city': 'Tokyo'} result=The weather in Tokyo is sunny and 22°C.
 ```
 
+## Upgrading to 0.5.0
+
+No changes are needed. All new features are off by default and set separately on each agent.
+
+## Upgrading to 0.4.0
+
+No changes are needed. Code written for 0.3.x keeps working and sends the same requests, and every new feature is off until you use it. Two edge cases behave differently: a provider that keeps calling tools after they are withdrawn no longer causes an endless loop, and an `async def` tool called through `run()` now reports an error to the model instead of the text of a coroutine object.
+
 ## Upgrading to 0.3.0
 
 The knowledge index catalog is now stored as `catalog.json` instead of `catalog.pkl`. Loading an index required unpickling it, which meant a saved index could execute arbitrary code — so the pickle path was removed rather than kept as a fallback.
@@ -444,6 +723,7 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `embedding_model` | `str` | `"openai/text-embedding-3-small"` | Model used for RAG embeddings |
 | `max_retries` | `int` | `3` | Retries on 429/5xx/connection errors, with exponential backoff and jitter |
 | `timeout` | `float \| None` | `None` | Per-request timeout in seconds (SDK default when omitted) |
+| `stream_usage` | `bool` | `True` | Request token usage when streaming; turn off if the provider rejects `stream_options` |
 
 ### `AgentBase`
 
@@ -466,14 +746,30 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `max_history_messages` | `int \| None` | `None` | Cap on stored `chat()` history; oldest turns are dropped (unlimited when `None`) |
 | `attachment_budget_chars` | `int \| None` | `None` | Max characters inlined per text/PDF attachment; longer files keep only their head and tail (unlimited when `None`) |
 | `debug` | `bool` | `False` | Print tool calls and retrievals to stdout |
+| `hooks` | `AgentHooks \| None` | `None` | Callbacks fired around model requests and tool calls |
+| `output_type` | `Any` | `None` | Pydantic model or type the final answer must match; the object is in `RunResult.parsed` |
+| `output_retries` | `int` | `2` | How many times an invalid answer is sent back for correction |
+| `approval_handler` | `Callable \| None` | `None` | Decides on calls to tools marked with `requires_approval`; only `True` approves |
+| `limits` | `RunLimits \| None` | `None` | Limits on tokens, time and tool calls per run |
+| `checkpoint` | `Callable \| None` | `None` | Called with a `RunState` after each step |
+| `context` | `ContextPolicy \| None` | `None` | When and how to compact old messages |
+| `max_parallel_tools` | `int` | `1` | How many tools may run at the same time |
+| `max_agent_depth` | `int \| None` | `None` | How many levels of agents may work below this one |
+| `planning` | `bool` | `False` | Let the model keep a task list |
+| `reviewer` | `Reviewer \| None` | `None` | Checks each final answer |
 
 | Method | Description |
 |---|---|
 | `ask(prompt, files)` | Single LLM call with optional knowledge retrieval; no tool calling |
 | `run(prompt, files, extra_tools)` | Full agentic loop — knowledge retrieval + tool calling until text response; `extra_tools` apply to this call only |
 | `chat(message, files, extra_tools)` | Like `run()` but accumulates conversation history across calls |
+| `run_detailed(...)`, `chat_detailed(...)`, `ask_detailed(...)` | Same as `run()`, `chat()` and `ask()` but return a `RunResult` |
+| `run_stream(...)`, `chat_stream(...)` | Same as `run()` and `chat()` but yield `StreamEvent` objects |
+| `resume(state, decisions, extra_tools, rerun_interrupted)`, `resume_stream(...)` | Continue a paused or saved run |
+| `arun`, `achat`, `aask`, ... | Async version of each call method above |
 | `reset_conversation()` | Clear the stored conversation history |
 | `register_tool(fn)` | Register a function as a tool; usable as a decorator |
+| `as_tool(name, description, use_async)` | Wrap the agent as a tool function for another agent |
 | `ingest_knowledge(save)` | Parse, embed, and index documents in `knowledge_folder_path` |
 | `load_knowledge()` | Restore a previously saved index from `knowledge_index_dir` |
 | `load_or_ingest_knowledge()` | Load saved index if one exists (re-syncing changed files), otherwise ingest and save |
@@ -496,5 +792,14 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `AgentPipelineBase` | Chains multiple `AgentBase` instances in sequence |
 | `KnowledgeBase` | Document ingestion, embedding, and FAISS retrieval; `sync()` re-embeds only changed files |
 | `DocumentChunk` | Dataclass representing a retrieved text chunk, including its `score` |
+| `RunResult`, `StreamEvent`, `Usage`, `ToolCall`, `ToolCallRecord` | Types describing the outcome of a call |
+| `OutputValidationError` | Raised when an answer still does not match `output_type` after all retries |
+| `AgentHooks` | Base class for callbacks |
+| `RunLimits`, `ContextPolicy`, `Reviewer`, `Review` | Settings for the run features |
+| `RunState`, `PendingCall`, `PlanStep` | Saved progress of a run and its parts |
+| `PAUSE` | Returned by an approval handler to decide later |
+| `RunPaused`, `ReviewError`, `AgentDepthError` | Raised when a run pauses, a reviewer gives no verdict, or agents nest too deeply |
+| `run_alone` | Decorator marking a tool that must not overlap with others |
+| `requires_approval` | Decorator marking a tool that needs approval before each call |
 | `build_tool_schema` | Builds an OpenAI-compatible tool schema from a function's hints and docstring |
 | `execute_tool_loop` | Runs the agentic tool-calling loop against any OpenAI-compatible client; handles both structural `tool_calls` and inline JSON text tool calls |
