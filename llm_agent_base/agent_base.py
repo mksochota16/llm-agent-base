@@ -22,7 +22,28 @@ def _read_file_as_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore")
 
 
-def _build_user_content(prompt: str, files: Optional[list[str]]) -> Union[str, list]:
+def _truncate_attachment(name: str, text: str, budget_chars: int) -> str:
+    """Keep the head and tail of an oversized attachment, marking the gap."""
+    if len(text) <= budget_chars:
+        return text
+    head_len = (budget_chars + 1) // 2
+    tail_len = budget_chars // 2
+    # Slice from an explicit start: text[-0:] would return the whole text.
+    tail_start = len(text) - tail_len
+    marker = (
+        f"[... FILE '{name}' TRUNCATED BY llm-agent-base: "
+        f"kept the first {head_len} and last {tail_len} of "
+        f"{len(text)} characters; {tail_start - head_len} "
+        f"middle characters omitted ...]"
+    )
+    return f"{text[:head_len]}\n{marker}\n{text[tail_start:]}"
+
+
+def _build_user_content(
+    prompt: str,
+    files: Optional[list[str]],
+    budget_chars: Optional[int] = None,
+) -> Union[str, list]:
     if not files:
         return prompt
     parts: list = [{"type": "text", "text": prompt}]
@@ -40,6 +61,8 @@ def _build_user_content(prompt: str, files: Optional[list[str]]) -> Union[str, l
             })
         else:
             text = _read_file_as_text(path)
+            if budget_chars is not None:
+                text = _truncate_attachment(path.name, text, budget_chars)
             parts.append({"type": "text", "text": f"[{path.name}]\n{text}"})
     return parts
 
@@ -63,11 +86,17 @@ class AgentBase:
         max_history_messages: Optional[int] = None,
         debug: bool = False,
         embedding_llm_config: Optional[LLMConnectionConfig] = None,
+        attachment_budget_chars: Optional[int] = None,
     ):
         if embedding_llm_config is not None and not knowledge_folder_path:
             raise ValueError(
                 "embedding_llm_config was provided but knowledge_folder_path "
                 "was not — there is no knowledge base to embed for."
+            )
+        if attachment_budget_chars is not None and attachment_budget_chars < 1:
+            raise ValueError(
+                "attachment_budget_chars must be a positive integer or None, "
+                f"got {attachment_budget_chars}"
             )
         self.system_prompt = system_prompt
         self.llm_config = llm_config
@@ -84,6 +113,8 @@ class AgentBase:
         self.max_iterations = max_iterations
         self.max_history_messages = max_history_messages
         self.debug = debug
+        # Per-file cap on attached text/PDF content; None means no limit.
+        self.attachment_budget_chars = attachment_budget_chars
         self._client = llm_config.build_client()
         self._kb: Optional[KnowledgeBase] = None
         self._tools: dict[str, tuple[Callable, dict]] = {}
@@ -111,6 +142,20 @@ class AgentBase:
         """
         self._tools[fn.__name__] = (fn, build_tool_schema(fn))
         return fn
+
+    def _merge_tools(
+        self, extra_tools: Optional[dict[str, tuple[Callable, dict]]]
+    ) -> dict[str, tuple[Callable, dict]]:
+        """Combine registered and per-call tools without mutating the instance."""
+        tools = dict(self._tools)
+        for name, entry in (extra_tools or {}).items():
+            if name in tools:
+                raise ValueError(
+                    f"extra_tools entry '{name}' collides with a tool already "
+                    f"registered on this agent; pick a unique tool name"
+                )
+            tools[name] = entry
+        return tools
 
     def _register_knowledge_tool(self, search_tool: bool = True, file_tool: bool = True) -> None:
         def search_knowledge(query: str) -> str:
@@ -262,8 +307,19 @@ class AgentBase:
             min_score=self.knowledge_min_score,
         )
 
-    def chat(self, message: str, files: Optional[list[str]] = None) -> str:
-        """Send a message and get a response, maintaining conversation history across calls."""
+    def chat(
+        self,
+        message: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[dict[str, tuple[Callable, dict]]] = None,
+    ) -> str:
+        """Send a message and get a response, maintaining conversation history across calls.
+
+        ``extra_tools`` maps tool names to ``(callable, schema)`` pairs (see
+        ``build_tool_schema``) offered to the model for this call only. A name
+        that is already registered on the agent raises ``ValueError``.
+        """
+        tools = self._merge_tools(extra_tools)
         chunks = self.retrieve_knowledge(message)
         system = self.system_prompt
         if chunks:
@@ -272,7 +328,7 @@ class AgentBase:
 
         # Built once: attachments are read from disk and base64-encoded here, so
         # building it twice would re-read every file.
-        user_message = {"role": "user", "content": _build_user_content(message, files)}
+        user_message = {"role": "user", "content": _build_user_content(message, files, self.attachment_budget_chars)}
 
         messages = (
             [{"role": "system", "content": system}]
@@ -284,7 +340,7 @@ class AgentBase:
             self._client,
             self.llm_config.model,
             messages,
-            self._tools,
+            tools,
             debug=self.debug,
             temperature=self.temperature,
             response_format=self.response_format,
@@ -325,7 +381,7 @@ class AgentBase:
             "model": self.llm_config.model,
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user", "content": _build_user_content(prompt, files)},
+                {"role": "user", "content": _build_user_content(prompt, files, self.attachment_budget_chars)},
             ],
         }
         if self.temperature is not None:
@@ -335,7 +391,19 @@ class AgentBase:
         content = self._client.chat.completions.create(**kwargs).choices[0].message.content
         return content or ""
 
-    def run(self, prompt: str, files: Optional[list[str]] = None) -> str:
+    def run(
+        self,
+        prompt: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[dict[str, tuple[Callable, dict]]] = None,
+    ) -> str:
+        """Run the full agentic loop: knowledge retrieval plus tool calling.
+
+        ``extra_tools`` maps tool names to ``(callable, schema)`` pairs (see
+        ``build_tool_schema``) offered to the model for this call only. A name
+        that is already registered on the agent raises ``ValueError``.
+        """
+        tools = self._merge_tools(extra_tools)
         chunks = self.retrieve_knowledge(prompt)
 
         system = self.system_prompt
@@ -345,14 +413,14 @@ class AgentBase:
 
         messages = [
             {"role": "system", "content": system},
-            {"role": "user", "content": _build_user_content(prompt, files)},
+            {"role": "user", "content": _build_user_content(prompt, files, self.attachment_budget_chars)},
         ]
 
         return execute_tool_loop(
             self._client,
             self.llm_config.model,
             messages,
-            self._tools,
+            tools,
             debug=self.debug,
             temperature=self.temperature,
             response_format=self.response_format,
