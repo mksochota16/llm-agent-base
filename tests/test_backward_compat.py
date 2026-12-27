@@ -7,7 +7,8 @@ import pytest
 
 from fakes import call, make_agent, text
 from llm_agent_base import (
-    AgentBase, AgentPipelineBase, LLMConnectionConfig, build_tool_schema, execute_tool_loop,
+    AgentBase, AgentPipelineBase, LLMConnectionConfig, RunResult, StreamEvent,
+    build_tool_schema, execute_tool_loop,
 )
 
 
@@ -33,6 +34,23 @@ def test_constructor_only_grows_at_the_end():
     params = _params(AgentBase.__init__)
     assert params[:len(CONSTRUCTOR)] == CONSTRUCTOR
     assert all(isinstance(p, tuple) for p in params[len(CONSTRUCTOR):])
+
+
+def test_0_4_0_interface():
+    added = [("hooks", None), ("output_type", None), ("output_retries", 2), ("approval_handler", None)]
+    start = len(CONSTRUCTOR)
+    assert _params(AgentBase.__init__)[start:start + len(added)] == added
+    for prefix, suffix in [("", "_detailed"), ("", "_stream"), ("a", ""), ("a", "_detailed"), ("a", "_stream")]:
+        for name in ("run", "chat"):
+            params = _params(getattr(AgentBase, f"{prefix}{name}{suffix}"))
+            assert params[2:] == [("files", None), ("extra_tools", None)]
+    for name in ("ask_detailed", "aask", "aask_detailed"):
+        assert _params(getattr(AgentBase, name)) == ["self", "prompt", ("files", None)]
+    assert _params(AgentBase.as_tool)[:3] == ["self", "name", "description"]
+    assert [f for f in vars(RunResult(text="x"))][:6] == [
+        "text", "stop_reason", "usage", "tool_calls", "llm_calls", "parsed",
+    ]
+    assert [f for f in StreamEvent("text").__dict__][:5] == ["type", "text", "call", "record", "result"]
 
 
 def test_method_signatures():

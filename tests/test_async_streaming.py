@@ -10,7 +10,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from llm_agent_base import AgentBase, AgentHooks, LLMConnectionConfig, OutputValidationError, requires_approval
+from llm_agent_base import (
+    PAUSE, AgentBase, AgentHooks, ContextPolicy, LLMConnectionConfig, OutputValidationError, Review,
+    Reviewer, RunState, requires_approval,
+)
 
 INLINE = '{"name": "add", "arguments": {"a": 1, "b": 2}}'
 USAGE = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
@@ -321,3 +324,98 @@ class TestStreaming:
         server.replies = [(["a", "b"], [])]
         _collect(_agent(server, hooks=Recorder()), "sync")
         assert seen == [("ab", 5, "m")]
+
+
+# ---------------------------------------------------------------------------
+# Run features over a real connection
+# ---------------------------------------------------------------------------
+
+class TestRunFeatures:
+    @both
+    def test_parallel_events(self, server, mode):
+        barrier = threading.Barrier(2, timeout=10)
+
+        def meet(n: int) -> int:
+            barrier.wait()
+            return n
+
+        server.replies = [([], [tool("meet", '{"n": 0}'), tool("meet", '{"n": 1}', 1, "c1")]), (["ok"], [])]
+        events = _collect(_agent(server, [meet], max_parallel_tools=2), mode)
+        assert [e.type for e in events] == ["tool_start"] * 2 + ["tool_end"] * 2 + ["text", "result"]
+        assert [m["content"] for m in server.requests[1]["messages"][-2:]] == ["0", "1"]
+
+    @both
+    def test_pause_and_resume_as_streams(self, server, mode):
+        @requires_approval
+        def pay() -> str:
+            return "paid"
+
+        server.replies = [(["Paying. "], [tool("pay", "{}")]), (["done"], [])]
+        agent = _agent(server, [pay], approval_handler=lambda c: PAUSE)
+        events = _collect(agent, mode, "chat")
+        assert [e.type for e in events] == ["text", "tool_start", "result"]
+        assert agent._conversation_messages == []
+
+        state = RunState.from_json(events[-1].result.state.to_json())
+        decisions = {state.awaiting_approval[0].id: True}
+        if mode == "sync":
+            events = list(agent.resume_stream(state, decisions))
+        else:
+            async def consume():
+                return [e async for e in agent.aresume_stream(state, decisions)]
+            events = asyncio.run(consume())
+        assert [e.type for e in events] == ["tool_start", "tool_end", "text", "result"]
+        # What was saved must be accepted by the API like the original message.
+        sent = server.requests[1]["messages"]
+        assert sent[2]["tool_calls"][0]["id"] == sent[3]["tool_call_id"] == "c0"
+        assert [m["content"] for m in agent._conversation_messages] == ["hi", "done"]
+
+    def test_aresume(self, server):
+        @requires_approval
+        def pay() -> str:
+            return "paid"
+
+        server.replies = [([], [tool("pay", "{}")]), (["done"], [])]
+        agent = _agent(server, [pay], approval_handler=lambda c: PAUSE)
+
+        async def main():
+            paused = await agent.arun_detailed("hi")
+            return await agent.aresume(paused.state, {"c0": True})
+        assert asyncio.run(main()).text == "done"
+
+    @both
+    def test_only_an_accepted_answer_is_shown(self, server, mode):
+        reviewer = Reviewer(lambda request, answer: Review(answer == "good", "no"))
+        server.replies = [(["ba", "d"], []), (["go", "od"], [])]
+        assert _texts(_collect(_agent(server, reviewer=reviewer), mode)) == ["good"]
+
+    def test_async_reviewer_function(self, server):
+        async def check(request, answer):
+            return Review(True)
+
+        server.replies = [(["ok"], [])]
+        result = asyncio.run(_agent(server, reviewer=Reviewer(check)).arun_detailed("hi"))
+        assert result.review.approved
+
+    @both
+    def test_plan_events_and_hidden_early_answer(self, server, mode):
+        def plan(status):
+            return [tool("update_plan", json.dumps({"steps": [{"step": "a", "status": status}]}))]
+
+        server.replies = [([], plan("pending")), (["early"], []), ([], plan("done")), (["fi", "nal"], [])]
+        events = _collect(_agent(server, planning=True), mode)
+        assert _texts(events) == ["fi", "nal"]
+        assert [e.plan[0].status for e in events if e.type == "plan"] == ["pending", "done"]
+
+    @both
+    def test_summary_uses_its_own_connection_and_is_not_streamed(self, server, mode):
+        def fetch() -> str:
+            return "x" * 4000
+
+        cheap = LLMConnectionConfig(model="cheap", api_key="k", base_url=server.url, max_retries=0)
+        policy = ContextPolicy(1500, keep_recent=2, max_tool_result_chars=4000, summarizer=cheap)
+        server.replies = [([], [tool("fetch", "{}")])] * 2 + [(["SUMMARY"], []), (["ok"], [])]
+        events = _collect(_agent(server, [fetch], context=policy, config={"stream_usage": False}), mode)
+        assert _texts(events) == ["ok"]
+        assert [r["model"] for r in server.requests] == ["m", "m", "cheap", "m"]
+        assert "stream" not in server.requests[2]

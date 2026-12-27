@@ -3,6 +3,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Optional
 
 from .planning import PlanStep
+from .review import Review
 
 
 @dataclass
@@ -74,6 +75,10 @@ class RunResult:
     state: Any = None  # a RunState when paused
     # The task list, on agents with ``planning``; None if the model made none.
     plan: Optional[list[PlanStep]] = None
+    # The verdict on ``text``, on agents with a ``reviewer``, and the runs of
+    # the reviewing agent.
+    review: Optional[Review] = None
+    review_runs: "list[RunResult]" = field(default_factory=list, repr=False)
 
     @property
     def total_usage(self) -> Usage:
@@ -86,7 +91,7 @@ class RunResult:
         return total
 
     def _helpers(self) -> "list[RunResult]":
-        return [child for record in self.tool_calls for child in record.children]
+        return [child for record in self.tool_calls for child in record.children] + self.review_runs
 
     def __str__(self) -> str:
         return self.text

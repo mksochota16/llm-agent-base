@@ -21,6 +21,7 @@ from .llm_connection_config import LLMConnectionConfig
 from .output import OutputSpec, OutputValidationError
 from .planning import PLAN_TOOL, format_plan, unfinished
 from .results import AgentHooks, StreamEvent, ToolCall, ToolCallRecord
+from .review import Review, Reviewer, request_text
 from .state import PendingCall, RunState
 from .tool_calling import (
     _MAX_ITERATIONS,
@@ -57,6 +58,7 @@ class LoopConfig:
     checkpoint: Optional[Callable[[RunState], Any]] = None
     context: Optional[ContextPolicy] = None
     planning: bool = False
+    reviewer: Optional[Reviewer] = None
     max_parallel_tools: int = 1
     # Running inside a tool of another agent.
     nested: bool = False
@@ -175,7 +177,7 @@ class ToolLoop:
                 continue
 
             result.text = content or ""
-            if not self._check_answer(result.text, offer_tools):
+            if not (yield from self._check_answer(result.text, offer_tools)):
                 yield from self._checkpoint()
                 continue
             if held := result.text[request.streamed_chars:]:
@@ -307,8 +309,8 @@ class ToolLoop:
 
     def _live_text(self) -> str:
         """Which text a streaming driver may show before the response is judged."""
-        if self.config.output is not None:
-            return "none"  # only show an answer that validated
+        if self.config.output is not None or self.config.reviewer is not None:
+            return "none"  # only show an answer that passed
         if self._plan_unfinished():
             return "none"  # the answer will be sent back once
         if self.config.tools and self.state.forced is None:
@@ -469,12 +471,18 @@ class ToolLoop:
                 return
             if verdict is not True:
                 call.preset = denial(call.name, verdict)
+            else:
+                call.approved = True
         call.status = "ready"
 
     def _settled(self, call: PendingCall) -> Optional[tuple[str, str]]:
         """``(status, text)`` for a call that is answered without running."""
-        if self._tool(call.name) is None:
+        fn = self._tool(call.name)
+        if fn is None:
             return "error", f"Error: unknown tool '{call.name}'"
+        if call.preset is None and call.bad_arguments is None and needs_approval(fn) and not call.approved:
+            # The tool appeared or changed after the call had been cleared.
+            return denial(call.name, "it was not approved")
         return call.preset
 
     def _execute_call(self, call: PendingCall):
@@ -596,7 +604,7 @@ class ToolLoop:
             and not self.state.plan_reminded and bool(unfinished(self.result.plan))
         )
 
-    def _check_answer(self, text: str, offer_tools: bool) -> bool:
+    def _check_answer(self, text: str, offer_tools: bool):
         """Whether ``text`` stands. If not, the model has been told why."""
         config, state = self.config, self.state
         if offer_tools and self._plan_unfinished():
@@ -623,7 +631,35 @@ class ToolLoop:
                     "Reply with the corrected JSON only."
                 ))
                 return False
+        if config.reviewer is not None:
+            return (yield from self._review(text, config.reviewer))
         return True
+
+    def _review(self, text: str, reviewer: Reviewer):
+        """Have the answer checked; return whether it is final.
+
+        Errors of the reviewer are not guarded, so that an unchecked answer is
+        never taken for a checked one.
+        """
+        state = self.state
+        request = request_text(state.messages[state.user_index]["content"])
+        scope = ToolScope(self.result.review_runs, self.config.depth_left)
+        review = yield Invoke(reviewer.check, (request, text), scope=scope)
+        if not isinstance(review, Review):
+            raise TypeError(f"the reviewer must return a Review, got {review!r}")
+        self.result.review = review
+        if self.config.debug:
+            print(f"[debug] review: {'approved' if review.approved else f'rejected: {review.feedback}'}")
+        if review.approved or state.review_rounds >= reviewer.max_rounds:
+            return True
+        if self._limit_reached() in ("token_limit", "time_limit"):
+            return True
+        state.review_rounds += 1
+        self._send_back(text, (
+            f"A reviewer did not accept this answer:\n{review.feedback or '(no reason given)'}\n"
+            "Fix the problems and reply with the complete corrected answer."
+        ))
+        return False
 
     def _send_back(self, answer: str, feedback: str) -> None:
         self.state.messages.append({"role": "assistant", "content": answer or "(empty answer)"})

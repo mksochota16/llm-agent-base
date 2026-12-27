@@ -9,6 +9,7 @@ from .llm_connection_config import LLMConnectionConfig
 from .output import OutputValidationError
 from .planning import PlanStep
 from .results import AgentHooks, RunResult, StreamEvent, ToolCall, ToolCallRecord, Usage
+from .review import Review, Reviewer, ReviewError
 from .state import PendingCall, RunPaused, RunState
 from .tool_calling import build_tool_schema, execute_tool_loop
 
@@ -25,6 +26,9 @@ __all__ = [
     "PAUSE",
     "PendingCall",
     "PlanStep",
+    "Review",
+    "ReviewError",
+    "Reviewer",
     "RunLimits",
     "RunPaused",
     "RunResult",

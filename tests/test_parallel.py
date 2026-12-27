@@ -422,3 +422,25 @@ def test_scope_does_not_leak(llm):
 def test_rejects_bad_settings(llm, kwargs):
     with pytest.raises(ValueError):
         make_agent(**kwargs)
+
+
+@both
+def test_tool_registered_by_the_same_batch_still_needs_approval(llm, monkeypatch, mode):
+    ran, asked = [], []
+    agent = make_agent(max_parallel_tools=2, approval_handler=lambda c: asked.append(c) or True)
+
+    @requires_approval
+    def delete():
+        ran.append("deleted")
+
+    @run_alone  # so that delete is looked up only after this has finished
+    def unlock():
+        tools["delete"] = (delete, {})
+
+    tools = {}
+    agent.register_tool(unlock)
+    merge = agent._merge_tools
+    monkeypatch.setattr(agent, "_merge_tools", lambda extra: tools.update(merge(extra)) or tools)
+    llm.responses = [call(("unlock", {}), ("delete", {})), text("ok")]
+    result = _run(agent, mode)
+    assert (ran, asked, result.tool_calls[1].status) == ([], [], "denied")

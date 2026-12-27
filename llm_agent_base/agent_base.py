@@ -17,6 +17,7 @@ from .llm_connection_config import LLMConnectionConfig
 from .output import OutputSpec
 from .planning import PLAN_TOOL, PLANNING_INSTRUCTIONS, plan_tool
 from .results import AgentHooks, RunResult, StreamEvent
+from .review import Reviewer
 from .state import RunPaused, RunState, digest
 from .tool_calling import _MAX_ITERATIONS, build_tool_schema
 
@@ -120,6 +121,7 @@ class AgentBase:
         max_parallel_tools: int = 1,
         max_agent_depth: Optional[int] = None,
         planning: bool = False,
+        reviewer: Optional[Reviewer] = None,
     ):
         if embedding_llm_config is not None and not knowledge_folder_path:
             raise ValueError(
@@ -162,6 +164,7 @@ class AgentBase:
         self.max_parallel_tools = max_parallel_tools
         self.max_agent_depth = max_agent_depth
         self.planning = planning
+        self.reviewer = reviewer
         self.output_retries = output_retries
         self._output = OutputSpec(output_type) if output_type is not None else None
         self._client = llm_config.build_client()
@@ -442,6 +445,7 @@ class AgentBase:
             checkpoint=self.checkpoint,
             context=self.context,
             planning=self.planning,
+            reviewer=self.reviewer,
             max_parallel_tools=self.max_parallel_tools,
             nested=current_scope.get() is not None,
             depth_left=enter_run(state.result, self.max_agent_depth),
@@ -489,7 +493,9 @@ class AgentBase:
             if call_id not in waiting:
                 raise ValueError(f"no call with id '{call_id}' is waiting for approval; waiting: {list(waiting)}")
             call = waiting[call_id]
-            if verdict is not True:
+            if verdict is True:
+                call.approved = True
+            else:
                 call.preset = denial(call.name, verdict)
             call.status = "ready"
         for call in state.pending:

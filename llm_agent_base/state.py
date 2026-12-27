@@ -25,6 +25,7 @@ class PendingCall:
     preset: Optional[tuple[str, str]] = None
     # waiting -> (paused ->) ready -> started -> done
     status: str = "waiting"
+    approved: bool = False
     record: Optional[ToolCallRecord] = None
     error: Optional[str] = None
 
@@ -66,6 +67,7 @@ class RunState:
     history_compacted: bool = False
     summary_failed: bool = False
     plan_reminded: bool = False
+    review_rounds: int = 0
 
     @property
     def awaiting_approval(self) -> list[PendingCall]:
@@ -151,7 +153,7 @@ def _record_from_dict(data: dict) -> ToolCallRecord:
 
 
 def _result_to_dict(result: RunResult) -> dict:
-    # ``parsed`` and ``state`` are produced again when the run finishes.
+    # ``parsed``, ``review`` and ``state`` are produced again at the end.
     return {
         "text": result.text,
         "stop_reason": result.stop_reason,
@@ -159,6 +161,7 @@ def _result_to_dict(result: RunResult) -> dict:
         "tool_calls": [_record_to_dict(r) for r in result.tool_calls],
         "llm_calls": result.llm_calls,
         "plan": None if result.plan is None else [asdict(step) for step in result.plan],
+        "review_runs": [_result_to_dict(r) for r in result.review_runs],
     }
 
 
@@ -168,4 +171,5 @@ def _result_from_dict(data: dict) -> RunResult:
         "usage": Usage(**data["usage"]),
         "tool_calls": [_record_from_dict(r) for r in data["tool_calls"]],
         "plan": None if data["plan"] is None else [PlanStep(**step) for step in data["plan"]],
+        "review_runs": [_result_from_dict(r) for r in data["review_runs"]],
     })
