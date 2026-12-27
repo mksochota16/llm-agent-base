@@ -1,0 +1,84 @@
+"""Public types describing what happened during an agent call."""
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+
+@dataclass
+class Usage:
+    """Token counts summed over every model request of a call.
+
+    Counts stay at zero when the provider does not report usage.
+    """
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+    def add(self, reported) -> None:
+        """Add the ``usage`` object of one response; ``None`` is ignored."""
+        for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            count = getattr(reported, name, None)
+            if isinstance(count, int):
+                setattr(self, name, getattr(self, name) + count)
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """A tool call requested by the model."""
+
+    name: str
+    arguments: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ToolCallRecord:
+    """A finished tool call and the text that was reported back to the model."""
+
+    name: str
+    arguments: dict
+    result: str
+    status: Literal["ok", "error", "denied"]
+    duration: float  # seconds spent in the tool itself
+
+
+@dataclass
+class RunResult:
+    """Outcome of ``run_detailed()``, ``chat_detailed()`` or ``ask_detailed()``.
+
+    ``stop_reason`` says why the call ended:
+
+    - ``"completed"``: the model gave its final answer
+    - ``"length"``: the answer was cut off by the provider's token limit
+    - ``"max_iterations"``: the answer was forced once ``max_iterations`` was used up
+    - ``"tool_call_limit"``: the answer was forced after too many inline tool calls
+    """
+
+    text: str
+    stop_reason: Literal["completed", "length", "max_iterations", "tool_call_limit"] = "completed"
+    usage: Usage = field(default_factory=Usage)
+    tool_calls: list[ToolCallRecord] = field(default_factory=list)
+    llm_calls: int = 0
+    parsed: Any = None
+
+    def __str__(self) -> str:
+        return self.text
+
+
+class AgentHooks:
+    """Callbacks fired during an agent call. Subclass and override what you need.
+
+    Hooks run inline, so keep them quick. An exception raised by a hook is not
+    swallowed: it aborts the call, which makes a hook a valid place to stop one.
+    """
+
+    def on_llm_start(self, messages: list) -> None:
+        """Called before each model request with the messages being sent."""
+
+    def on_llm_end(self, response) -> None:
+        """Called with each raw chat completion response."""
+
+    def on_tool_start(self, call: ToolCall) -> None:
+        """Called when the model requests a tool, before it runs."""
+
+    def on_tool_end(self, record: ToolCallRecord) -> None:
+        """Called once a tool call has finished, failed or been denied."""

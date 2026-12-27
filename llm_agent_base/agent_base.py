@@ -3,9 +3,14 @@ import mimetypes
 from pathlib import Path
 from typing import Callable, Literal, Optional, Union
 
+from ._drivers import Loop, drive_sync
 from .knowledge_base import DocumentChunk, KnowledgeBase
 from .llm_connection_config import LLMConnectionConfig
-from .tool_calling import _MAX_ITERATIONS, build_tool_schema, execute_tool_loop
+from .results import AgentHooks, RunResult
+from .tool_calling import _MAX_ITERATIONS, build_tool_schema, tool_loop
+
+# Tool name -> (callable, JSON schema)
+ToolDict = dict[str, tuple[Callable, dict]]
 
 _DEFAULT_KNOWLEDGE_FILE_MAX_CHARS = 20_000
 
@@ -87,6 +92,7 @@ class AgentBase:
         debug: bool = False,
         embedding_llm_config: Optional[LLMConnectionConfig] = None,
         attachment_budget_chars: Optional[int] = None,
+        hooks: Optional[AgentHooks] = None,
     ):
         if embedding_llm_config is not None and not knowledge_folder_path:
             raise ValueError(
@@ -115,6 +121,7 @@ class AgentBase:
         self.debug = debug
         # Per-file cap on attached text/PDF content; None means no limit.
         self.attachment_budget_chars = attachment_budget_chars
+        self.hooks = hooks
         self._client = llm_config.build_client()
         self._kb: Optional[KnowledgeBase] = None
         self._tools: dict[str, tuple[Callable, dict]] = {}
@@ -143,9 +150,7 @@ class AgentBase:
         self._tools[fn.__name__] = (fn, build_tool_schema(fn))
         return fn
 
-    def _merge_tools(
-        self, extra_tools: Optional[dict[str, tuple[Callable, dict]]]
-    ) -> dict[str, tuple[Callable, dict]]:
+    def _merge_tools(self, extra_tools: Optional[ToolDict]) -> ToolDict:
         """Combine registered and per-call tools without mutating the instance."""
         tools = dict(self._tools)
         for name, entry in (extra_tools or {}).items():
@@ -307,37 +312,22 @@ class AgentBase:
             min_score=self.knowledge_min_score,
         )
 
-    def chat(
-        self,
-        message: str,
-        files: Optional[list[str]] = None,
-        extra_tools: Optional[dict[str, tuple[Callable, dict]]] = None,
-    ) -> str:
-        """Send a message and get a response, maintaining conversation history across calls.
-
-        ``extra_tools`` maps tool names to ``(callable, schema)`` pairs (see
-        ``build_tool_schema``) offered to the model for this call only. A name
-        that is already registered on the agent raises ``ValueError``.
-        """
-        tools = self._merge_tools(extra_tools)
-        chunks = self.retrieve_knowledge(message)
+    def _build_messages(self, prompt: str, files: Optional[list[str]], history: list) -> list:
+        """Assemble system prompt, retrieved context, history and the new user turn."""
+        chunks = self.retrieve_knowledge(prompt)
         system = self.system_prompt
         if chunks:
             context = "\n\n".join(f"[{c.source}]\n{c.text}" for c in chunks)
             system = f"{system}\n\n<context>\n{context}\n</context>"
+        content = _build_user_content(prompt, files, self.attachment_budget_chars)
+        return [
+            {"role": "system", "content": system},
+            *history,
+            {"role": "user", "content": content},
+        ]
 
-        # Built once: attachments are read from disk and base64-encoded here, so
-        # building it twice would re-read every file.
-        user_message = {"role": "user", "content": _build_user_content(message, files, self.attachment_budget_chars)}
-
-        messages = (
-            [{"role": "system", "content": system}]
-            + list(self._conversation_messages)
-            + [user_message]
-        )
-
-        response = execute_tool_loop(
-            self._client,
+    def _loop(self, messages: list, tools: dict, single_call: bool = False) -> Loop:
+        return tool_loop(
             self.llm_config.model,
             messages,
             tools,
@@ -345,12 +335,42 @@ class AgentBase:
             temperature=self.temperature,
             response_format=self.response_format,
             max_iterations=self.max_iterations,
+            hooks=self.hooks,
+            single_call=single_call,
         )
 
+    def _remember(self, user_message: dict, response: str) -> None:
         self._conversation_messages.append(user_message)
         self._conversation_messages.append({"role": "assistant", "content": response})
         self._trim_history()
-        return response
+
+    def chat(
+        self,
+        message: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> str:
+        """Send a message and get a response, maintaining conversation history across calls.
+
+        ``extra_tools`` maps tool names to ``(callable, schema)`` pairs (see
+        ``build_tool_schema``) offered to the model for this call only. A name
+        that is already registered on the agent raises ``ValueError``.
+        """
+        return self.chat_detailed(message, files, extra_tools).text
+
+    def chat_detailed(
+        self,
+        message: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> RunResult:
+        """Like :meth:`chat`, returning a :class:`RunResult`."""
+        tools = self._merge_tools(extra_tools)
+        messages = self._build_messages(message, files, self._conversation_messages)
+        user_message = messages[-1]
+        result = drive_sync(self._client, self._loop(messages, tools))
+        self._remember(user_message, result.text)
+        return result
 
     def _trim_history(self) -> None:
         """Drop the oldest turns once history exceeds ``max_history_messages``."""
@@ -371,31 +391,18 @@ class AgentBase:
 
     def ask(self, prompt: str, files: Optional[list[str]] = None) -> str:
         """Single LLM call with optional knowledge retrieval but no tool calling."""
-        chunks = self.retrieve_knowledge(prompt)
-        system = self.system_prompt
-        if chunks:
-            context = "\n\n".join(f"[{c.source}]\n{c.text}" for c in chunks)
-            system = f"{system}\n\n<context>\n{context}\n</context>"
+        return self.ask_detailed(prompt, files).text
 
-        kwargs: dict = {
-            "model": self.llm_config.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": _build_user_content(prompt, files, self.attachment_budget_chars)},
-            ],
-        }
-        if self.temperature is not None:
-            kwargs["temperature"] = self.temperature
-        if self.response_format is not None:
-            kwargs["response_format"] = self.response_format
-        content = self._client.chat.completions.create(**kwargs).choices[0].message.content
-        return content or ""
+    def ask_detailed(self, prompt: str, files: Optional[list[str]] = None) -> RunResult:
+        """Like :meth:`ask`, returning a :class:`RunResult`."""
+        messages = self._build_messages(prompt, files, [])
+        return drive_sync(self._client, self._loop(messages, {}, single_call=True))
 
     def run(
         self,
         prompt: str,
         files: Optional[list[str]] = None,
-        extra_tools: Optional[dict[str, tuple[Callable, dict]]] = None,
+        extra_tools: Optional[ToolDict] = None,
     ) -> str:
         """Run the full agentic loop: knowledge retrieval plus tool calling.
 
@@ -403,26 +410,15 @@ class AgentBase:
         ``build_tool_schema``) offered to the model for this call only. A name
         that is already registered on the agent raises ``ValueError``.
         """
+        return self.run_detailed(prompt, files, extra_tools).text
+
+    def run_detailed(
+        self,
+        prompt: str,
+        files: Optional[list[str]] = None,
+        extra_tools: Optional[ToolDict] = None,
+    ) -> RunResult:
+        """Like :meth:`run`, returning a :class:`RunResult`."""
         tools = self._merge_tools(extra_tools)
-        chunks = self.retrieve_knowledge(prompt)
-
-        system = self.system_prompt
-        if chunks:
-            context = "\n\n".join(f"[{c.source}]\n{c.text}" for c in chunks)
-            system = f"{system}\n\n<context>\n{context}\n</context>"
-
-        messages = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": _build_user_content(prompt, files, self.attachment_budget_chars)},
-        ]
-
-        return execute_tool_loop(
-            self._client,
-            self.llm_config.model,
-            messages,
-            tools,
-            debug=self.debug,
-            temperature=self.temperature,
-            response_format=self.response_format,
-            max_iterations=self.max_iterations,
-        )
+        messages = self._build_messages(prompt, files, [])
+        return drive_sync(self._client, self._loop(messages, tools))

@@ -24,6 +24,7 @@ pip install llm-agent-base
 - **Pipelines** — chain multiple agents so each agent's output becomes the next agent's input
 - **Temperature control** — set per-agent temperature for precise or creative responses
 - **Response format** — enforce JSON output or structured schemas via the OpenAI response format API
+- **Detailed results and hooks** — inspect token usage, tool calls and the stop reason, or follow a call as it runs
 - **Debug mode** — optional logging of tool calls and knowledge retrievals
 
 ## Quick start
@@ -385,6 +386,41 @@ agent = AgentBase(..., attachment_budget_chars=200_000)
 
 The limit applies to each file separately, not to the whole message, and the marker is added on top of it. Images are never truncated.
 
+### Detailed results
+
+`run()`, `chat()` and `ask()` return the answer as a string. To see what happened along the way, use `run_detailed()`, `chat_detailed()` or `ask_detailed()`, which take the same arguments and return a `RunResult`:
+
+```python
+result = agent.run_detailed("What is the weather in Tokyo?")
+
+result.text                # the same string run() returns
+result.stop_reason         # "completed", "length", "max_iterations" or "tool_call_limit"
+result.usage.total_tokens  # summed over every model request (0 if the provider reports none)
+result.llm_calls           # number of model requests
+
+for record in result.tool_calls:
+    print(record.name, record.arguments, record.status, record.duration)
+```
+
+### Hooks
+
+Subclass `AgentHooks` to log, trace or stop a call while it runs. Override only the methods you need:
+
+```python
+from llm_agent_base import AgentHooks
+
+class Tracer(AgentHooks):
+    def on_tool_start(self, call):
+        print("calling", call.name, call.arguments)
+
+    def on_tool_end(self, record):
+        print(record.name, record.status, f"{record.duration:.2f}s")
+
+agent = AgentBase(..., hooks=Tracer())
+```
+
+`on_llm_start(messages)` and `on_llm_end(response)` fire around each model request. An exception raised in a hook aborts the call, so a hook can also enforce a limit.
+
 ### Agent pipelines
 
 Chain agents so the output of one becomes the input of the next:
@@ -466,12 +502,14 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `max_history_messages` | `int \| None` | `None` | Cap on stored `chat()` history; oldest turns are dropped (unlimited when `None`) |
 | `attachment_budget_chars` | `int \| None` | `None` | Max characters inlined per text/PDF attachment; longer files keep only their head and tail (unlimited when `None`) |
 | `debug` | `bool` | `False` | Print tool calls and retrievals to stdout |
+| `hooks` | `AgentHooks \| None` | `None` | Callbacks fired around model requests and tool calls |
 
 | Method | Description |
 |---|---|
 | `ask(prompt, files)` | Single LLM call with optional knowledge retrieval; no tool calling |
 | `run(prompt, files, extra_tools)` | Full agentic loop — knowledge retrieval + tool calling until text response; `extra_tools` apply to this call only |
 | `chat(message, files, extra_tools)` | Like `run()` but accumulates conversation history across calls |
+| `run_detailed(...)`, `chat_detailed(...)`, `ask_detailed(...)` | Same as `run()`, `chat()` and `ask()` but return a `RunResult` |
 | `reset_conversation()` | Clear the stored conversation history |
 | `register_tool(fn)` | Register a function as a tool; usable as a decorator |
 | `ingest_knowledge(save)` | Parse, embed, and index documents in `knowledge_folder_path` |
@@ -496,5 +534,7 @@ agent.ingest_knowledge(save=True)   # or just delete .kb_index and run as usual
 | `AgentPipelineBase` | Chains multiple `AgentBase` instances in sequence |
 | `KnowledgeBase` | Document ingestion, embedding, and FAISS retrieval; `sync()` re-embeds only changed files |
 | `DocumentChunk` | Dataclass representing a retrieved text chunk, including its `score` |
+| `RunResult`, `Usage`, `ToolCall`, `ToolCallRecord` | Types describing the outcome of a call |
+| `AgentHooks` | Base class for callbacks |
 | `build_tool_schema` | Builds an OpenAI-compatible tool schema from a function's hints and docstring |
 | `execute_tool_loop` | Runs the agentic tool-calling loop against any OpenAI-compatible client; handles both structural `tool_calls` and inline JSON text tool calls |

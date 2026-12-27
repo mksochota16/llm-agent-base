@@ -1,11 +1,17 @@
 import inspect
 import json
 import re
+import time
 from enum import Enum
 from typing import Callable, Literal, Union, get_args, get_origin, get_type_hints
 
+from ._drivers import Invoke, LLMRequest, Loop, drive_sync
+from .results import AgentHooks, RunResult, ToolCall, ToolCallRecord
+
 _MAX_TEXT_TOOL_CALLS = 5
 _MAX_ITERATIONS = 10
+# Rounds of structural calls still served after tools are no longer offered.
+_MAX_OVERTIME_ROUNDS = 10
 
 _JSON_TYPE_MAP = {
     str: "string",
@@ -304,6 +310,204 @@ def _strip_tool_call(text: str, tool_name: str) -> str:
     return text
 
 
+_NO_RESULTS = (
+    "Tool '{name}' returned no results. "
+    "The information you requested was not found."
+)
+
+
+def _run_tool(call: ToolCall, fn: Callable | None, bad_arguments: Exception | None, hooks: AgentHooks):
+    """Run one tool call; return its :class:`ToolCallRecord` and any exception."""
+    hooks.on_tool_start(call)
+    status, duration, error = "ok", 0.0, None
+    if fn is None:
+        status, result = "error", f"Error: unknown tool '{call.name}'"
+    else:
+        started = time.perf_counter()
+        try:
+            if bad_arguments is not None:
+                raise bad_arguments
+            raw_result = yield Invoke(fn, kwargs=call.arguments)
+            result = "" if raw_result is None else str(raw_result)
+            if not result.strip():
+                result = _NO_RESULTS.format(name=call.name)
+        except Exception as e:
+            status, error = "error", e
+            result = (
+                f"Error: tool '{call.name}' failed: {e}. "
+                "Proceed without this tool's result using the "
+                "information you already have."
+            )
+        duration = time.perf_counter() - started
+    record = ToolCallRecord(call.name, call.arguments, result, status, duration)
+    hooks.on_tool_end(record)
+    return record, error
+
+
+def _parse_structural_arguments(raw) -> tuple[dict, Exception | None]:
+    """Decode the arguments of a structural call into ``(arguments, error)``."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        # A zero-argument tool: providers vary between omitting arguments,
+        # sending null, or sending "".
+        return {}, None
+    try:
+        args = _normalize_tool_arguments(raw)
+    except Exception as e:
+        return {}, e
+    if args is None:
+        return {}, TypeError(f"tool arguments must be a JSON object, got {raw!r}")
+    return args, None
+
+
+def tool_loop(
+    model: str,
+    messages: list,
+    tools: dict[str, tuple[Callable, dict]],
+    debug: bool = False,
+    temperature: float | None = None,
+    response_format: dict | None = None,
+    max_iterations: int = _MAX_ITERATIONS,
+    hooks: AgentHooks | None = None,
+    single_call: bool = False,
+) -> Loop:
+    """The agentic loop, as a generator of effects for a driver to perform.
+
+    With ``single_call`` the first response is the answer, whatever it holds.
+    See :func:`execute_tool_loop` for the behaviour of the loop itself.
+    """
+    hooks = hooks or AgentHooks()
+    outcome = RunResult(text="")
+    tool_schemas = [schema for _, schema in tools.values()]
+    text_tool_calls = 0
+    iterations = 0
+    overtime = 0
+    # Set once tool calling is over for good and the next text is the answer.
+    forced: str | None = "completed" if single_call else None
+
+    while True:
+        offer_tools = bool(tool_schemas) and forced is None and iterations < max_iterations
+        if tool_schemas and forced is None and not offer_tools and debug:
+            print(f"[debug] max_iterations ({max_iterations}) reached; requesting final answer without tools")
+
+        kwargs = {"model": model, "messages": messages}
+        if offer_tools:
+            kwargs["tools"] = tool_schemas
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+
+        hooks.on_llm_start(messages)
+        response = yield LLMRequest(kwargs)
+        hooks.on_llm_end(response)
+        iterations += 1
+        outcome.llm_calls += 1
+        outcome.usage.add(getattr(response, "usage", None))
+        choice = response.choices[0]
+        msg = choice.message
+
+        if forced is None and choice.finish_reason == "tool_calls" and msg.tool_calls:
+            messages.append(msg)
+            if not offer_tools:
+                overtime += 1
+            # Some providers keep calling tools that are no longer offered.
+            # That is tolerated for a while, but must not go on forever.
+            refuse = overtime > _MAX_OVERTIME_ROUNDS
+            for tc in msg.tool_calls:
+                name = tc.function.name
+                if refuse:
+                    result = (
+                        "Error: the maximum number of iterations has been reached. "
+                        "No further tool calls are allowed. Provide your final "
+                        "answer now using the information already gathered."
+                    )
+                else:
+                    fn, _ = tools.get(name, (None, None))
+                    args, bad_arguments = _parse_structural_arguments(tc.function.arguments)
+                    record, _ = yield from _run_tool(ToolCall(name, args), fn, bad_arguments, hooks)
+                    outcome.tool_calls.append(record)
+                    result = record.result
+                    if debug and fn is None:
+                        print(f"[debug] LLM called unknown tool '{name}'")
+                    elif debug and record.status == "ok":
+                        print(f"[debug] tool '{name}' args={args} result={result}")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": result,
+                })
+            if refuse:
+                forced = "max_iterations"
+            continue
+
+        # No structural tool calls: check for tool call(s) emitted as inline
+        # JSON text before returning the content as the final answer.
+        content = msg.content
+        # Only tool calls that name a registered tool are intercepted; genuine
+        # JSON output that merely resembles a tool call is left as the answer.
+        found = _extract_text_tool_call(content, set(tools)) if content and forced is None else None
+
+        if found is None:
+            outcome.text = content or ""
+            if getattr(choice, "finish_reason", None) == "length":
+                outcome.stop_reason = "length"
+            elif forced is not None:
+                outcome.stop_reason = forced
+            elif tool_schemas and not offer_tools:
+                outcome.stop_reason = "max_iterations"
+            return outcome
+
+        # Budget exhausted: the call is valid but cannot run. Tell the model
+        # why and force a single final answer without tools, instead of
+        # leaking the raw tool-call JSON as the answer.
+        if not offer_tools or text_tool_calls >= _MAX_TEXT_TOOL_CALLS:
+            if text_tool_calls >= _MAX_TEXT_TOOL_CALLS:
+                forced = "tool_call_limit"
+                reason = "the maximum number of tool calls has been reached"
+            else:
+                forced = "max_iterations"
+                reason = "the maximum number of iterations has been reached"
+            if debug:
+                print(f"[debug] inline tool call not executed ({reason}); forcing final answer")
+            messages.append({"role": "assistant", "content": content})
+            messages.append({
+                "role": "user",
+                "content": (
+                    f"Your tool call could not be executed because {reason}. "
+                    "No further tool calls are allowed. Using only the "
+                    "information already gathered, provide your final answer "
+                    "now in the required output format, without any tool calls."
+                ),
+            })
+            continue
+
+        assistant_text = content
+        for tool_name in dict.fromkeys(name for name, _ in found):
+            assistant_text = _strip_tool_call(assistant_text, tool_name)
+        assistant_text = assistant_text.strip()
+        if assistant_text:
+            messages.append({"role": "assistant", "content": assistant_text})
+
+        # A model may batch several argument sets under one tool name; run
+        # each and feed back one result per call. The ids carry the call
+        # index because providers can reject duplicate tool_call_ids.
+        for index, (tool_name, args) in enumerate(found):
+            fn, _ = tools[tool_name]
+            record, error = yield from _run_tool(ToolCall(tool_name, args), fn, None, hooks)
+            outcome.tool_calls.append(record)
+            if debug:
+                if error is None:
+                    print(f"[debug] text tool call '{tool_name}' args={args} result={record.result}")
+                else:
+                    print(f"[debug] text tool call '{tool_name}' raised: {error}")
+            messages.append({
+                "role": "tool",
+                "tool_call_id": f"text_{tool_name}_{text_tool_calls}_{index}",
+                "content": record.result,
+            })
+        text_tool_calls += 1
+
+
 def execute_tool_loop(
     client,
     model: str,
@@ -325,149 +529,12 @@ def execute_tool_loop(
     model to answer in text, so the loop always terminates and always returns a
     string.
     """
-    tool_schemas = [schema for _, schema in tools.values()]
-    text_tool_calls = 0
-    iterations = 0
-
-    while True:
-        offer_tools = bool(tool_schemas) and iterations < max_iterations
-        if tool_schemas and not offer_tools and debug:
-            print(f"[debug] max_iterations ({max_iterations}) reached; requesting final answer without tools")
-
-        kwargs = {"model": model, "messages": messages}
-        if offer_tools:
-            kwargs["tools"] = tool_schemas
-        if temperature is not None:
-            kwargs["temperature"] = temperature
-        if response_format is not None:
-            kwargs["response_format"] = response_format
-
-        response = client.chat.completions.create(**kwargs)
-        iterations += 1
-        choice = response.choices[0]
-        msg = choice.message
-
-        # Structural tool calls: execute and feed back (existing behavior).
-        if choice.finish_reason == "tool_calls" and msg.tool_calls:
-            messages.append(msg)
-            for tc in msg.tool_calls:
-                fn, _ = tools.get(tc.function.name, (None, None))
-                if fn is None:
-                    result = f"Error: unknown tool '{tc.function.name}'"
-                    if debug:
-                        print(f"[debug] LLM called unknown tool '{tc.function.name}'")
-                else:
-                    try:
-                        raw = tc.function.arguments
-                        if raw is None or (isinstance(raw, str) and not raw.strip()):
-                            # A zero-argument tool: providers vary between
-                            # omitting arguments, sending null, or sending "".
-                            args = {}
-                        else:
-                            args = _normalize_tool_arguments(raw)
-                            if args is None:
-                                raise TypeError(
-                                    "tool arguments must be a JSON object, got "
-                                    f"{raw!r}"
-                                )
-                        raw_result = fn(**args)
-                        result = "" if raw_result is None else str(raw_result)
-                        if not result.strip():
-                            result = (
-                                f"Tool '{tc.function.name}' returned no results. "
-                                "The information you requested was not found."
-                            )
-                        if debug:
-                            print(f"[debug] tool '{tc.function.name}' args={args} result={result}")
-                    except Exception as e:
-                        result = (
-                            f"Error: tool '{tc.function.name}' failed: {e}. "
-                            "Proceed without this tool's result using the "
-                            "information you already have."
-                        )
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": result,
-                })
-            continue
-
-        # No structural tool calls: check for tool call(s) emitted as inline
-        # JSON text before returning the content as the final answer.
-        content = msg.content
-        # Only tool calls that name a registered tool are intercepted; genuine
-        # JSON output that merely resembles a tool call is left as the answer.
-        found = _extract_text_tool_call(content, set(tools)) if content else None
-
-        if found is not None:
-            # Budget exhausted: the call is valid but cannot run. Tell the model
-            # why and force a single final answer without tools, instead of
-            # leaking the raw tool-call JSON as the answer.
-            if not offer_tools or text_tool_calls >= _MAX_TEXT_TOOL_CALLS:
-                reason = (
-                    "the maximum number of tool calls has been reached"
-                    if text_tool_calls >= _MAX_TEXT_TOOL_CALLS
-                    else "the maximum number of iterations has been reached"
-                )
-                if debug:
-                    print(f"[debug] inline tool call not executed ({reason}); forcing final answer")
-                messages.append({"role": "assistant", "content": content})
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        f"Your tool call could not be executed because {reason}. "
-                        "No further tool calls are allowed. Using only the "
-                        "information already gathered, provide your final answer "
-                        "now in the required output format, without any tool calls."
-                    ),
-                })
-                # One final call with tools withheld so the model must answer in
-                # text. Returns immediately: the budget counters are not
-                # advanced here, so continuing would loop without progress.
-                final_kwargs = {"model": model, "messages": messages}
-                if temperature is not None:
-                    final_kwargs["temperature"] = temperature
-                if response_format is not None:
-                    final_kwargs["response_format"] = response_format
-                final = client.chat.completions.create(**final_kwargs)
-                return final.choices[0].message.content or ""
-
-            assistant_text = content
-            for tool_name in dict.fromkeys(name for name, _ in found):
-                assistant_text = _strip_tool_call(assistant_text, tool_name)
-            assistant_text = assistant_text.strip()
-            if assistant_text:
-                messages.append({"role": "assistant", "content": assistant_text})
-
-            # A model may batch several argument sets under one tool name; run
-            # each and feed back one result per call. The ids carry the call
-            # index because providers can reject duplicate tool_call_ids.
-            for index, (tool_name, args) in enumerate(found):
-                fn, _ = tools[tool_name]
-                try:
-                    raw_result = fn(**args)
-                    result = "" if raw_result is None else str(raw_result)
-                    if not result.strip():
-                        result = (
-                            f"Tool '{tool_name}' returned no results. "
-                            "The information you requested was not found."
-                        )
-                    if debug:
-                        print(f"[debug] text tool call '{tool_name}' args={args} result={result}")
-                except Exception as e:
-                    result = (
-                        f"Error: tool '{tool_name}' failed: {e}. "
-                        "Proceed without this tool's result using the "
-                        "information you already have."
-                    )
-                    if debug:
-                        print(f"[debug] text tool call '{tool_name}' raised: {e}")
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": f"text_{tool_name}_{text_tool_calls}_{index}",
-                    "content": result,
-                })
-            text_tool_calls += 1
-            continue
-
-        return content or ""
+    return drive_sync(client, tool_loop(
+        model,
+        messages,
+        tools,
+        debug=debug,
+        temperature=temperature,
+        response_format=response_format,
+        max_iterations=max_iterations,
+    )).text
